@@ -236,6 +236,13 @@ Entries before the rename keep the names that were current at the time.
 - **Some icons showed only a fragment.** The vendored Octicons kept the first
   path of every icon, so multi-path glyphs — the copy-key button, download,
   log — rendered as bare corners. The bundle now carries whole icons.
+- **A backend that dropped out briefly 503'd requests for its model.** A
+  failed health probe wiped the backend's model list, so while it was
+  restarting (or missed the 5 s probe under load) its model looked like one
+  no backend serves: requests were logged as model `unknown`, answered 503
+  after `stuck_timeout` and shown as *never dispatched*. An offline backend
+  now keeps its last listing and API family, so the requests wait and are
+  dispatched when it is back.
 
 
 ### Breaking

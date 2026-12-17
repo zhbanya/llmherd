@@ -7630,6 +7630,50 @@ mod tests {
         worker.abort();
     }
 
+    /// A backend that drops out (restart, a probe missing PROBE_TIMEOUT under
+    /// load) still serves its model once it is back: the failed probe must not
+    /// erase its listing, or every request for that model reads as unservable
+    /// and is 503'd after `stuck_timeout` without ever being dispatched — what
+    /// prod saw on 2026-12-17 while Brainiac was away for under 3 minutes.
+    #[tokio::test]
+    async fn request_waits_for_an_offline_backend_that_lists_its_model() {
+        // Nothing listens on :9: every health round the worker runs fails.
+        // The backend is already offline with its last listing, as after the
+        // first failed probe; the worker's own rounds must not erase it.
+        let state = new_test_state(vec!["http://127.0.0.1:9".into()]);
+        {
+            let mut backends = state.backends.lock_or_recover();
+            backends[0].is_online = false;
+            backends[0].api_type = BackendApiType::OpenAi;
+            backends[0].available_models = Arc::new(set(&["qwen3.8-27b"]));
+        }
+        let mut rx = enqueue_qwen_request(&state);
+        let worker = tokio::spawn(run_worker(state.clone()));
+
+        // Well past stuck_timeout (1 s), and past the first (immediate) health
+        // round: still queued, not 503'd.
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        assert!(
+            matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "the request was answered instead of waiting for the backend"
+        );
+        assert_eq!(
+            state
+                .queues
+                .lock_or_recover()
+                .get("tester")
+                .map_or(0, |q| q.len()),
+            1
+        );
+        {
+            let backends = state.backends.lock_or_recover();
+            assert!(!backends[0].is_online);
+            assert!(backends[0].available_models.contains("qwen3.8-27b"));
+            assert_eq!(backends[0].api_type, BackendApiType::OpenAi);
+        }
+        worker.abort();
+    }
+
     /// Backend mock that records `(path, Authorization header)` for every
     /// request and answers 200. `/api/tags` returns an Ollama-style listing
     /// so the health probes keep `llama3` available on it.

@@ -575,29 +575,37 @@ fn parse_kv_free_pct(body: &str) -> Option<u8> {
 /// overwritten by a probe that cannot see it.
 pub fn apply_probe(b: &mut BackendStatus, probe: BackendProbe) {
     b.is_online = probe.is_online;
-    if b.forced_api.is_empty() {
-        b.api_type = probe.api_type;
-    } else {
-        b.api_type = b.forced_api;
-    }
-    let mut available = probe.available_models;
-    available.extend(b.declared_models.iter().cloned());
-    b.available_models = Arc::new(available);
-    b.loaded_models = Arc::new(probe.loaded_models);
-    // Loaded state is only KNOWN when the latest probe actually got data from
-    // a loaded-models endpoint; otherwise "available" implies "ready".
-    b.loaded_state_known = probe
-        .good_endpoints
-        .iter()
-        .any(|e| e == "/api/ps" || e == "/api/v1/models");
-    b.loaded_ctx = probe.loaded_ctx;
-    b.lmstudio = probe.lmstudio;
-    b.native_models = Arc::new(probe.native_models);
     // A backend that went offline keeps what it reported: it comes back with
-    // the same server, and capacity does not matter while it is down.
+    // the same server. An offline probe discovered nothing, and that says
+    // nothing about what the server serves: wiping the listing would make a
+    // backend that is down for a minute (a restart, a probe that missed
+    // PROBE_TIMEOUT under load) look like one that never had the model, so
+    // the dispatcher would judge its waiting requests unservable and 503 them
+    // after `stuck_timeout` instead of holding them until it is back. The
+    // family stays too: `Unknown` serves no route, with the same effect.
     if probe.is_online {
+        if b.forced_api.is_empty() {
+            b.api_type = probe.api_type;
+        }
+        let mut available = probe.available_models;
+        available.extend(b.declared_models.iter().cloned());
+        b.available_models = Arc::new(available);
+        b.loaded_models = Arc::new(probe.loaded_models);
+        // Loaded state is only KNOWN when the latest probe actually got data
+        // from a loaded-models endpoint; otherwise "available" implies "ready".
+        b.loaded_state_known = probe
+            .good_endpoints
+            .iter()
+            .any(|e| e == "/api/ps" || e == "/api/v1/models");
+        b.loaded_ctx = probe.loaded_ctx;
+        b.lmstudio = probe.lmstudio;
+        b.native_models = Arc::new(probe.native_models);
+        // Capacity only changes on a live answer: it does not matter while down.
         b.detected_slots = probe.slots;
         b.kv_free_pct = probe.kv_free_pct;
+    }
+    if !b.forced_api.is_empty() {
+        b.api_type = b.forced_api;
     }
     for e in &probe.good_endpoints {
         b.known_bad_endpoints.remove(e);
@@ -2617,6 +2625,36 @@ mod tests {
             .insert("multilingual".to_string());
         apply_probe(&mut b, probe_empty);
         assert_eq!(b.available_models.len(), 3);
+    }
+
+    /// A failed probe discovers nothing, and that must not read as "serves
+    /// nothing": a backend down for a restart keeps its listing and family, so
+    /// requests for its model keep waiting for it instead of being judged
+    /// unservable and 503'd after `stuck_timeout`. Back online, the fresh
+    /// listing is authoritative again.
+    #[test]
+    fn apply_probe_offline_keeps_the_last_listing() {
+        let mut b = test_backend(BackendApiType::OpenAi, false, &[], &[]);
+        let mut up = probe_claiming(BackendApiType::OpenAi);
+        up.available_models.insert("qwen".to_string());
+        apply_probe(&mut b, up);
+        assert!(b.available_models.contains("qwen"));
+
+        let mut down = probe_claiming(BackendApiType::Unknown);
+        down.is_online = false;
+        apply_probe(&mut b, down);
+        assert!(!b.is_online);
+        assert!(
+            b.available_models.contains("qwen"),
+            "an outage is not a removal"
+        );
+        assert_eq!(b.api_type, BackendApiType::OpenAi);
+
+        let mut back = probe_claiming(BackendApiType::OpenAi);
+        back.available_models.insert("gemma".to_string());
+        apply_probe(&mut b, back);
+        assert!(b.is_online);
+        assert_eq!(*b.available_models, HashSet::from(["gemma".to_string()]));
     }
 
     /// A declared name is declared for the backends the entry also loads onto —
