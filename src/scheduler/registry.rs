@@ -410,13 +410,15 @@ impl EngineRuntime {
                     0,
                 );
                 let model = wm.get_or_insert_with(|| {
-                    CacheModel::new(
-                        KvMode::SharedPool,
-                        EvictRule::HalogenKeepNewest,
-                        cap,
-                        source,
-                        &sched_settings,
-                    )
+                    // The mode comes from the polled engine (design D10):
+                    // a halogen pool is shared and forgets keep-newest;
+                    // a fallback engine is slot-bound plain LRU.
+                    let (mode, rule) = if tel.halogen() {
+                        (KvMode::SharedPool, EvictRule::HalogenKeepNewest)
+                    } else {
+                        (KvMode::SlotBound, EvictRule::PlainLru)
+                    };
+                    CacheModel::new(mode, rule, cap, source, &sched_settings)
                 });
                 if let Some(c) = &tel.cache {
                     model.note_cache_counters(c);
@@ -486,8 +488,8 @@ impl EngineRuntime {
         out
     }
 
-    /// Sleep this long to the nearest lease/grace expiry (at most 5 s so the
-    /// loop still refreshes telemetry on quiet engines).
+    /// Sleep this long to the nearest lease/grace expiry — at most 2 s, so
+    /// the loop still refreshes telemetry on quiet engines.
     pub fn wake_after(&self) -> Duration {
         let st = self.state.lock_or_recover();
         st.engine
@@ -1067,6 +1069,53 @@ impl SchedulerRegistry {
                         .is_some_and(|b| now.saturating_duration_since(q.arrived_at) >= b)
             })
         })
+    }
+
+    /// Estimated seconds until this session gets its turn: its queue
+    /// position plus the busy slots' predicted returns (design D10 — the
+    /// give-up `Retry-After` input; `wake_after` caps at 2 s for timer
+    /// accuracy and would always read as the 5 s floor). Requests fill the
+    /// slots in waves: the one at queue position `p` waits for the `p`-th
+    /// predicted slot free-up, cycling the slot list at the average turn.
+    pub fn estimated_wait_s(&self, url: &str, session: &str) -> f64 {
+        let Some(rt) = self.get(url) else {
+            return 0.0;
+        };
+        let st = rt.state.lock_or_recover();
+        let now = Instant::now();
+        let pos = st
+            .engine
+            .queue
+            .iter()
+            .position(|q| q.session == session)
+            .unwrap_or(0);
+        let mut frees: Vec<f64> = st
+            .engine
+            .slots
+            .iter()
+            .map(|sl| match sl.state {
+                LeaseState::Held => {
+                    crate::scheduler::lease::t_rem(&st.engine, sl.index, now).unwrap_or(0.0)
+                }
+                LeaseState::Active => sl
+                    .session
+                    .as_deref()
+                    .and_then(|id| st.engine.sessions.get(id))
+                    .and_then(|s| s.run.as_ref())
+                    .map(|r| {
+                        let budget = r.tau_s.max(st.engine.settings.default_run_s as f64);
+                        let elapsed =
+                            now.saturating_duration_since(r.started).as_secs_f64();
+                        (budget - elapsed).max(0.0)
+                    })
+                    .unwrap_or(0.0),
+                _ => 0.0,
+            })
+            .collect();
+        frees.sort_by(|a, b| a.total_cmp(b));
+        let n = frees.len().max(1);
+        let avg = frees.iter().sum::<f64>() / n as f64;
+        frees[pos % n] + (pos / n) as f64 * avg
     }
 
     /// Context tokens of the session's last prompt (`0` for a stranger).

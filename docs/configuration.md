@@ -178,9 +178,9 @@ The scheduler's tunables live in `settings.scheduler`. Every key is optional and
 settings:
   scheduler:
     k_same: 5                    # steal factor for an equal-class victim (default 5)
-    k_high: 2                    # steal factor for a higher-class victim (default 2)
-    min_steal_s: 30              # a lease this young is never stolen (default 30)
-    network_grace_s: 15          # grace for a client that vanished mid-stream (default 15)
+    k_high: 2                    # steal factor when a high run borrows a normal lease (default 2)
+    min_steal_s: 30              # floor of the predicted return a steal must also clear (default 30)
+    network_grace_s: 15          # grace added on top of a tool-wait deadline (default 15)
     default_tool_timeout_s: 600  # tool-wait bound with no header or profile (default 600)
     retry_place_grace_s: 30      # a retried request keeps its queue place this long (default 30)
     park_grace_s:                # how long a parked lease is held, per class
@@ -189,10 +189,10 @@ settings:
       normal: 60
       high: 300
     top_park_s: 900              # top's reservation after its run (default 900)
-    evict_immunity_s: 600        # anti-thrash immunity of a fresh lease (default 600)
+    evict_immunity_s: 600        # a session evicted just now is not evicted again this long (default 600)
     max_evictions_per_10min: 3   # per-engine eviction budget (default 3)
     default_short_s: 5           # assumed short-turn length without history (default 5)
-    long_threshold_s: 120        # a longer turn counts as long for the load bank (default 120)
+    long_threshold_s: 120        # a past tool wait this long marks the session long-tool-prone (default 120)
     lindy_factor: 1.0            # Lindy growth of an over-long tool wait (default 1.0)
     top_throttle: exclusive      # lower work beside top: exclusive | cap:n (default exclusive)
     top_release_min_s: 10        # shortest hold of top's slot during a tool wait (default 10)

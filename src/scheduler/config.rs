@@ -59,9 +59,9 @@ pub fn resolve_scheduler(configured: Option<SchedulerMode>, detected_slots: Opti
 /// settings:
 ///   scheduler:
 ///     k_same: 5                  # steal factor for an equal-class victim
-///     k_high: 2                  # steal factor for a higher-class victim
-///     min_steal_s: 30            # never steal a lease younger than this
-///     network_grace_s: 15        # grace for a client on the network
+///     k_high: 2                  # steal factor when a high run borrows a normal lease
+///     min_steal_s: 30            # floor of the predicted return a steal must also clear
+///     network_grace_s: 15        # grace added on top of a tool-wait deadline
 ///     default_tool_timeout_s: 600
 ///     retry_place_grace_s: 30    # a retried request keeps its queue place
 ///     park_grace_s:              # per class; how long a parked lease is held
@@ -70,10 +70,10 @@ pub fn resolve_scheduler(configured: Option<SchedulerMode>, detected_slots: Opti
 ///       normal: 60
 ///       high: 300
 ///     top_park_s: 900            # top's reservation after its run
-///     evict_immunity_s: 600      # anti-thrash: a fresh lease is not stolen
+///     evict_immunity_s: 600      # a session evicted just now is not evicted again this long
 ///     max_evictions_per_10min: 3 # per-engine eviction budget
 ///     default_short_s: 5         # expected length of a short turn
-///     long_threshold_s: 120      # a turn past this counts as long
+///     long_threshold_s: 120      # a past tool wait this long marks the session long-tool-prone
 ///     lindy_factor: 1.0          # Lindy growth of an over-long tool wait
 ///     top_throttle: exclusive    # exclusive | cap:n lower turns beside top
 ///     top_release_min_s: 10      # min hold of top's slot during a tool wait

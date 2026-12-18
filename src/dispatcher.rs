@@ -4132,7 +4132,10 @@ async fn lease_queue_hold(
                             "max_queue".to_string()
                         }
                     });
-                let retry = harness::retry_after_s(rt.wake_after().as_secs_f64());
+                // `Retry-After` from the queue math: position plus the busy
+                // slots' predicted returns (design D10) — the timer's
+                // `wake_after` caps at 2 s and always read as the floor.
+                let retry = harness::retry_after_s(state.scheduler.estimated_wait_s(url, session));
                 if step == HoldStep::Answer429 {
                     let (status, headers, body) = harness::answer_429(retry, &stall);
                     let mut hm = HeaderMap::new();
@@ -9745,6 +9748,52 @@ mod tests {
             rid: 1,
             redact_text: false,
         }
+    }
+
+    #[test]
+    fn retry_after_estimates_wait() {
+        // Design D10: the give-up `Retry-After` estimates from the queue
+        // position and the predicted lease returns. A held lease that returns
+        // in half a minute says half a minute — not the old `wake_after`
+        // (2 s cap, always clamped to the 5 s floor).
+        use crate::scheduler::registry::GrantReq;
+        let state = new_test_state(vec!["http://est-e:8080".into()]);
+        state.scheduler.set_enabled(true);
+        let url = "http://est-e:8080";
+        assert_eq!(
+            state.scheduler.sync_backend(url, Some(crate::config::SchedulerMode::Lease), Some(1)),
+            crate::scheduler::config::SchedulerKind::Lease
+        );
+        let rt = state.scheduler.get(url).unwrap();
+        {
+            let mut st = rt.state.lock_or_recover();
+            st.engine.session_mut("h", crate::scheduler::engine::Class::Normal);
+            crate::scheduler::lease::dispatch_turn(&mut st.engine, 0, "h", std::time::Instant::now());
+            crate::scheduler::lease::hold_for_tools(&mut st.engine, 0, std::time::Instant::now(), 600.0, 30.0);
+        }
+        fn normal<'a>(s: &'a str) -> GrantReq<'a> {
+            GrantReq {
+                session: s,
+                tenant: "",
+                class: crate::scheduler::engine::Class::Normal,
+                run_start: true,
+                warm: false,
+                uncached_tokens: 0,
+                max_queue_s: None,
+                run_id: "",
+                fairness_group: "",
+                no_kv_guard: false,
+                max_tokens: 0,
+            }
+        }
+        // The held lease blocks both run starts; they queue behind it.
+        assert_eq!(state.scheduler.grant(url, &normal("n1")), Some(false));
+        assert_eq!(state.scheduler.grant(url, &normal("n2")), Some(false));
+        let w1 = state.scheduler.estimated_wait_s(url, "n1");
+        let w2 = state.scheduler.estimated_wait_s(url, "n2");
+        assert!(w1 > 20.0 && w1 <= 30.0, "first waits for the 30 s return: {w1}");
+        assert!(w2 > w1, "the second waits a wave longer: {w2} vs {w1}");
+        assert_eq!(crate::scheduler::harness::retry_after_s(w1), 30);
     }
 
     #[test]
