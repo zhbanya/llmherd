@@ -1004,6 +1004,32 @@ mod tests {
     }
 
     #[test]
+    fn long_nonstream_keeps_lease() {
+        // Spec "Stale run bound covers silence only": the bound fires while
+        // NO upstream bytes have arrived. A non-streaming turn whose head
+        // arrived (the dispatcher marks `note_run_live` on it) keeps its
+        // lease through any generation time — it is producing, not silent.
+        // Only the never-answered stream parks at `stale_run_timeout_s`.
+        let t = t0();
+        let mut engine = eng(2);
+        let bound = engine.settings.stale_run_timeout_s;
+        add(&mut engine, "slow", Class::Normal, 900);
+        add(&mut engine, "dead", Class::Normal, 900);
+        dispatch_turn(&mut engine, 0, "slow", t);
+        dispatch_turn(&mut engine, 1, "dead", t);
+        // The response head of `slow` arrived: bytes are flowing upstream.
+        note_produced(&mut engine, "slow");
+        // Long past the bound: the answering turn holds; the silent one parks.
+        let stale = expire_stale_runs(&mut engine, t + Duration::from_secs(bound * 20));
+        assert_eq!(stale, vec![1], "only the silent stream is stale");
+        assert_eq!(
+            engine.slots[0].state,
+            LeaseState::Active,
+            "a long non-streaming turn is not stale"
+        );
+    }
+
+    #[test]
     fn boundary() {
         let t = t0();
         let mut engine = eng(1);

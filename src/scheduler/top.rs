@@ -701,6 +701,51 @@ mod tests {
         assert!(top.precedent.is_some(), "the first answer sets the precedent");
     }
 
+    /// Spec "Top waiting bound": the throttle hold is renewed every pass
+    /// while the top request still waits, lower turns resume once it gets
+    /// its slot, and a top that waited `top_run_bound_s` is answered 429.
+    #[test]
+    fn top_wait_bounds() {
+        let t = t0();
+        // Renewal: a waiting top re-arms the hold each pass; it is not a
+        // one-shot 5 s window that expires under a long lower turn.
+        let mut engine = eng(1);
+        add(&mut engine, "top", Class::Top);
+        add(&mut engine, "n", Class::Normal);
+        lease::dispatch_turn(&mut engine, 0, "n", t);
+        decide(&mut engine, &["top"], t);
+        engine.queue.push_back(run_start(req("top", t)));
+        let mut top = TopControl::new();
+        let mut sink = Sink::default();
+        pass(&mut engine, &mut top, t, &mut sink);
+        assert_eq!(top.top_free_at(), Some(at(t, 5)));
+        pass(&mut engine, &mut top, at(t, 4), &mut sink);
+        assert_eq!(top.top_free_at(), Some(at(t, 9)), "renewed while it waits");
+        // The top gets the slot (the lower turn ends): the hold is gone and
+        // lower work resumes on the next pass.
+        lease::apply_turn_marks(&mut engine, 0, at(t, 5));
+        let mut ledger = FairnessLedger::new();
+        let mut sink = Sink::default();
+        let out = schedule(&mut engine, &mut ledger, &mut top, at(t, 5), &mut sink);
+        assert!(out.dispatched.iter().any(|(s, _)| s == "top"));
+        pass(&mut engine, &mut top, at(t, 6), &mut sink);
+        assert_eq!(top.top_free_at(), None, "nothing waits any more");
+        // The wait bound: `top_run_bound_s` without a slot answers 429.
+        let bound = engine.settings.top_run_bound_s;
+        let mut engine = eng(1);
+        add(&mut engine, "top", Class::Top);
+        add(&mut engine, "keeper", Class::Top);
+        lease::dispatch_turn(&mut engine, 0, "keeper", t);
+        decide(&mut engine, &["top"], t);
+        engine.queue.push_back(run_start(req("top", t)));
+        let mut top = TopControl::new();
+        let mut sink = Sink::default();
+        pass(&mut engine, &mut top, at(t, bound - 1), &mut sink);
+        assert!(sink.giveups.is_empty(), "one second short: still waiting");
+        pass(&mut engine, &mut top, at(t, bound), &mut sink);
+        assert_eq!(sink.giveups, vec![("top".to_string(), 429)]);
+    }
+
     /// Decisions gate the take: `preempt` needs a strictly higher level, and a
     /// tenant tier at 450 outranks `top` without acting like it.
     #[test]

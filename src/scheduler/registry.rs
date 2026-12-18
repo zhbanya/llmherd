@@ -695,6 +695,28 @@ impl SchedulerRegistry {
                 st.stalls.remove(session);
                 true
             } else {
+            // The bounded yielding queue (spec "Bounded yielding queue"):
+            // while admission denies them, at most `queue_max` yielding run
+            // starts wait. One more never joins the queue — it answers 429
+            // under the give-up rules (the harness's give-up answer).
+            if req.class <= crate::scheduler::engine::Class::Low && req.run_start {
+                let waiting = st
+                    .engine
+                    .queue
+                    .iter()
+                    .filter(|q| {
+                        q.run_start
+                            && st
+                                .engine
+                                .sessions
+                                .get(&q.session)
+                                .is_some_and(|s| s.class <= crate::scheduler::engine::Class::Low)
+                    })
+                    .count();
+                if waiting >= st.engine.settings.queue_max as usize {
+                    return None;
+                }
+            }
             st.waste
                 .fold(&st.engine, throttle_waiters(&st.stalls), now);
             // The warm guess rides with the request: the completion scores it.
@@ -1480,6 +1502,65 @@ mod tests {
         );
         assert!(u1 > 0.0, "the active lease charged the pool");
         assert_eq!(u1, u2, "both engines read the one row");
+    }
+
+    #[test]
+    fn queue_max_overflows_to_429() {
+        // Spec "Bounded yielding queue": while admission denies them, at most
+        // `queue_max` yielding run starts wait; the overflow answers 429
+        // immediately (the give-up signal) and never joins the queue.
+        let r = reg();
+        let mut s = r.settings();
+        s.queue_max = 2;
+        r.set_settings(s);
+        assert_eq!(
+            r.sync_backend("http://e", Some(SchedulerMode::Lease), Some(1)),
+            SchedulerKind::Lease
+        );
+        fn lo<'a>(session: &'a str) -> GrantReq<'a> {
+            GrantReq {
+                session,
+                tenant: "",
+                class: Class::Low,
+                run_start: true,
+                warm: false,
+                uncached_tokens: 0,
+                max_queue_s: None,
+                run_id: "",
+                fairness_group: "",
+                no_kv_guard: false,
+                max_tokens: 0,
+            }
+        }
+        // The single slot is held busy (B > H): every low run start is denied
+        // admission and queues — until the bound is reached.
+        assert_eq!(
+            r.grant(
+                "http://e",
+                &GrantReq {
+                    session: "busy",
+                    tenant: "",
+                    class: Class::Normal,
+                    run_start: true,
+                    warm: false,
+                    uncached_tokens: 0,
+                    max_queue_s: None,
+                    run_id: "",
+                    fairness_group: "",
+                    no_kv_guard: false,
+                    max_tokens: 0,
+                }
+            ),
+            Some(true)
+        );
+        assert_eq!(r.grant("http://e", &lo("l1")), Some(false));
+        assert_eq!(r.grant("http://e", &lo("l2")), Some(false));
+        // The queue holds the two yielding waits; the third is the overflow.
+        assert_eq!(r.grant("http://e", &lo("l3")), None, "overflow gives up");
+        let rt = r.get("http://e").unwrap();
+        let st = rt.state.lock_or_recover();
+        assert_eq!(st.engine.queue.len(), 2, "l3 never joined the queue");
+        assert!(!st.engine.sessions.contains_key("l3"), "l3 never became a session");
     }
 
     #[test]

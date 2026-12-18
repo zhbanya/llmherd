@@ -225,7 +225,6 @@ settings:
     low_boost_after_s: 14400     # starvation that earns low its boost: clock runs from
                                  # the session's last run start (default 4 h)
     queue_max: 8                 # yielding run starts that may queue while the engine is overloaded (default 8)
-    cold_prefill_fill: 1.0       # fill factor of the cold-prefill cap (default 1.0)
     keepalive_s: 15              # SSE keepalive comments while queued (default 15)
     waste_horizon_s: 1800        # how far re-prefill waste is attributed (default 1800)
     waste_windows: [1, 15, 60]   # waste reporting windows, minutes (default shown)

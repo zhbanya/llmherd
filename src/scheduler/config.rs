@@ -100,7 +100,6 @@ pub fn resolve_scheduler(configured: Option<SchedulerMode>, detected_slots: Opti
 ///     low_boost_after_s: 14400   # the 4 h starvation boost (since the last
 ///                                # run started — queue time alone never boosts)
 ///     queue_max: 8               # yielding run starts queued while overloaded
-///     cold_prefill_fill: 1.0     # cold-prefill cap fill factor
 ///     keepalive_s: 15            # SSE keepalive comments while queued
 ///     waste_horizon_s: 1800      # how far re-prefill waste is attributed
 ///     waste_windows: [1, 15, 60] # minutes
@@ -226,10 +225,6 @@ pub struct SchedulerSettings {
     /// overloaded before the admission rescue closes.
     #[serde(default = "d_queue_max")]
     pub queue_max: u32,
-    /// Cold-prefill cap fill: the largest uncached prompt a cold run start
-    /// may bring is `prefill_rate × the class stall bound × cold_prefill_fill`.
-    #[serde(default = "d_cold_prefill_fill")]
-    pub cold_prefill_fill: f64,
     /// Which [`crate::scheduler::policy::PriorityPolicy`] decides run priorities.
     /// `default` is the only policy that ships; any other name fails parsing.
     #[serde(default = "d_policy")]
@@ -344,9 +339,6 @@ fn d_low_boost_after_s() -> u64 {
 fn d_queue_max() -> u32 {
     8
 }
-fn d_cold_prefill_fill() -> f64 {
-    1.0
-}
 fn d_policy() -> String {
     "default".to_string()
 }
@@ -403,7 +395,6 @@ impl Default for SchedulerSettings {
             fair_half_life_s: d_fair_half_life_s(),
             low_boost_after_s: d_low_boost_after_s(),
             queue_max: d_queue_max(),
-            cold_prefill_fill: d_cold_prefill_fill(),
             policy: d_policy(),
             top_run_bound_s: d_top_run_bound_s(),
             throttle_top_for_ms: d_throttle_top_for_ms(),
@@ -457,9 +448,6 @@ impl SchedulerSettings {
         positive(self.fair_half_life_s, "scheduler.fair_half_life_s")?;
         positive(self.low_boost_after_s, "scheduler.low_boost_after_s")?;
         positive(self.queue_max as u64, "scheduler.queue_max")?;
-        if !(0.1..=2.0).contains(&self.cold_prefill_fill) {
-            return Err("scheduler.cold_prefill_fill is between 0.1 and 2".into());
-        }
         positive(self.top_run_bound_s, "scheduler.top_run_bound_s")?;
         positive(self.throttle_top_for_ms, "scheduler.throttle_top_for_ms")?;
         // The only policy that exists; an unknown name is a configuration error.
@@ -997,7 +985,6 @@ backends:
         assert_eq!((s.telemetry_poll_s, s.fair_half_life_s), (2, 1800));
         assert_eq!(s.low_boost_after_s, 14_400);
         assert_eq!(s.queue_max, 8);
-        assert_eq!(s.cold_prefill_fill, 1.0);
         assert_eq!((s.keepalive_s, s.waste_horizon_s), (15, 1800));
         assert_eq!(s.waste_windows, vec![1u64, 15, 60]);
         assert!(s.harness_profiles.is_empty());

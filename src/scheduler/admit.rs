@@ -28,7 +28,7 @@
 //!    `H = 0`, so `low` needs the engine empty and below half busy. There is
 //!    no rescue path and no extra targets — this is the rule.
 //! 3. **Cold-prefill cap** — a cold run start whose uncached prompt exceeds
-//!    `prefill_rate × class bound × cold_prefill_fill` waits with
+//!    `prefill_rate × class bound` waits with
 //!    `cold_prefill_too_long`. `background` uses `background_prefill_max_stall_s`;
 //!    `low` uses `low_prefill_max_stall_s` and only while normal-or-higher work
 //!    is ACTIVE (the spec's waived-cold condition).
@@ -323,7 +323,7 @@ fn cold_prefill_rule(
         _ => Some(s.low_prefill_max_stall_s),
     };
     let bound = bound_s?;
-    let cap_tokens = view.prefill_tok_s * bound as f64 * s.cold_prefill_fill;
+    let cap_tokens = view.prefill_tok_s * bound as f64;
     if (req.uncached_tokens as f64) <= cap_tokens {
         return None;
     }
