@@ -734,6 +734,36 @@ impl Engine {
     }
 
     /// Look a session up, creating it on first sight with its default typical.
+    /// Drop sessions that are IDLE, hold no lease, keep no residency, have
+    /// no queue entry, and last completed a turn more than `waste_horizon_s`
+    /// ago (spec "Session states": the map must not grow forever — one-turn
+    /// `anon-{rid}` sessions self-clean). Returns the dropped ids.
+    pub fn prune_idle(&mut self, now: Instant) -> Vec<String> {
+        let horizon = Duration::from_secs(self.settings.waste_horizon_s);
+        let gone: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| {
+                s.state == SessionState::Idle
+                    && s.last_turn_end.is_some_and(|t| now.saturating_duration_since(t) > horizon)
+            })
+            .filter(|(id, _)| {
+                !self.slots.iter().any(|sl| {
+                    sl.session.as_deref() == Some(id.as_str())
+                        || sl.resident.as_deref() == Some(id.as_str())
+                })
+            })
+            .filter(|(id, _)| {
+                !self.queue.iter().any(|q| q.session.as_str() == id.as_str())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &gone {
+            self.sessions.remove(id);
+        }
+        gone
+    }
+
     pub fn session_mut(&mut self, id: &str, class: Class) -> &mut Session {
         let default_run_s = self.settings.default_run_s as f64;
         let id = id.to_string();
@@ -840,6 +870,51 @@ mod tests {
         sess.note_response(now + Duration::from_secs(120), false, 500);
         assert!(sess.typical_known());
         assert!((sess.typical_run_s() - 246.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn idle_sessions_pruned() {
+        // Task 9.2 (D9): IDLE + no lease + no residency + no queue entry,
+        // past `waste_horizon_s` — only then does a session leave the map.
+        let t = Instant::now();
+        let mut engine = Engine::new("http://e", 2, &Default::default());
+        let old = t - Duration::from_secs(engine.settings.waste_horizon_s + 60);
+        fn mk_idle(engine: &mut Engine, id: &str, old: Instant) {
+            let s = engine.session_mut(id, Class::Normal);
+            s.state = SessionState::Idle;
+            s.last_turn_end = Some(old);
+        }
+        mk_idle(&mut engine, "gone", old); // idle, unclaimed, past the horizon: pruned
+        mk_idle(&mut engine, "warm", old); // idle but its KV is resident: kept
+        engine.slots[0].resident = Some("warm".to_string());
+        mk_idle(&mut engine, "busy", old); // idle but a lease still names it: kept
+        engine.slots[1].session = Some("busy".to_string());
+        mk_idle(&mut engine, "waiting", old); // idle past the horizon but queued: kept
+        engine.queue.push_back(crate::scheduler::pass::QueuedRequest {
+            session: "waiting".to_string(),
+            tenant: "waiting".to_string(),
+            fairness_group: "default".to_string(),
+            arrived_at: t,
+            mid_run: false,
+            run_start: true,
+            warm: false,
+            max_queue_s: None,
+            reclaim: false,
+            uncached_tokens: 0,
+            bypass_prefill_gate: false,
+            boosted: false,
+        });
+        mk_idle(&mut engine, "recent", old); // idle but inside the horizon: kept
+        engine
+            .sessions
+            .get_mut("recent")
+            .unwrap()
+            .last_turn_end = Some(t - Duration::from_secs(engine.settings.waste_horizon_s / 2));
+        let pruned = engine.prune_idle(t);
+        assert_eq!(pruned, vec!["gone".to_string()]);
+        for keep in ["warm", "busy", "waiting", "recent"] {
+            assert!(engine.sessions.contains_key(keep), "{keep} must survive");
+        }
     }
 
     #[test]

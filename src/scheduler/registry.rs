@@ -479,7 +479,11 @@ impl EngineRuntime {
     pub fn run_pass(&self, now: Instant) -> PassOutcome {
         let view = self.view.lock_or_recover().clone();
         let mut st = self.state.lock_or_recover();
-        run_pass_state(&mut st, &view, now, &mut SinkRun::default())
+        let out = run_pass_state(&mut st, &view, now, &mut SinkRun::default());
+        // Housekeeping on the way out (task 9.2, D9): finished one-turn
+        // sessions leave the map once nobody could come back for them.
+        st.engine.prune_idle(now);
+        out
     }
 
     /// Sleep this long to the nearest lease/grace expiry (at most 5 s so the
@@ -1063,6 +1067,23 @@ impl SchedulerRegistry {
                         .is_some_and(|b| now.saturating_duration_since(q.arrived_at) >= b)
             })
         })
+    }
+
+    /// Context tokens of the session's last prompt (`0` for a stranger).
+    /// The warm prefill delta subtracts it from the prompt estimate
+    /// (design D9).
+    pub fn last_ctx_tokens(&self, url: &str, session: &str) -> u64 {
+        self.get(url)
+            .map(|rt| {
+                rt.state
+                    .lock_or_recover()
+                    .engine
+                    .sessions
+                    .get(session)
+                    .map(|s| s.ctx_tokens)
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0)
     }
 
     /// The session's scheduler state before this request (run-start

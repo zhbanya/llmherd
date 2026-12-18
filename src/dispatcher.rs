@@ -3985,6 +3985,20 @@ enum LeaseHold {
 /// `X-Max-Queue-Seconds` the registry reports, the late hold ending, the
 /// engine leaving lease mode) answer through [`crate::scheduler::harness`]
 /// and mark the queue place for a retry inside `Retry-After` + grace.
+/// The uncached prompt estimate the prefill gate costs (design D9): the
+/// whole body for a cold request; for a warm one, only what the engine
+/// cannot already hold — body/4 minus its last context, saturating. A
+/// warm mid-run turn with a big jump reaches the gate this way; the
+/// already-cached prefix does not count against it twice.
+fn uncached_estimate(warm: bool, body_len: usize, last_ctx_tokens: u64) -> u64 {
+    let est = (body_len / 4) as u64;
+    if warm {
+        est.saturating_sub(last_ctx_tokens)
+    } else {
+        est
+    }
+}
+
 /// The queue-control header claims after the tenant test (design D8): an
 /// unauthenticated request's `X-No-Kv-Guard` / `X-Fairness-Group` count as
 /// absent — only an authenticated tenant may name its fairness group or
@@ -4033,7 +4047,11 @@ async fn lease_queue_hold(
         run_start,
         false,
     );
-    let uncached = if run_start { (task.body.len() / 4) as u64 } else { 0 };
+    let uncached = uncached_estimate(
+        state.scheduler.is_warm(url, session),
+        task.body.len(),
+        state.scheduler.last_ctx_tokens(url, session),
+    );
     // Queue-control headers need an authenticated tenant (design D8, same
     // rule as `X-Session-Priority` claims): a keyless request's claims are
     // ignored as absent — it gets no say in the order everyone else queues in.
@@ -9874,6 +9892,77 @@ mod tests {
         let plain_stop = br#"{"choices":[{"finish_reason":"stop","message":{"content":"done"}}]}"#;
         let (had, _) = turn_had_tool_calls(plain_stop);
         assert!(!had, "run end");
+    }
+
+    #[test]
+    fn warm_delta_reaches_prefill_gate() {
+        // Design D9: the gate costs a warm request only what the engine
+        // cannot already hold. With the gate busy on a big cold prefill, a
+        // warm run start whose DELTA clears the small floor still waits
+        // (`prefill_gate`); the same prompt with a cached prefix under the
+        // floor walks past the gate untouched.
+        use crate::scheduler::registry::GrantReq;
+        let state = new_test_state(vec!["http://gate-e:8080".into()]);
+        state.scheduler.set_enabled(true);
+        let url = "http://gate-e:8080";
+        assert_eq!(
+            state.scheduler.sync_backend(url, Some(crate::config::SchedulerMode::Lease), Some(2)),
+            crate::scheduler::config::SchedulerKind::Lease
+        );
+        // The gate busy-holder: a big cold run start passes and leases.
+        assert_eq!(
+            state.scheduler.grant(
+                url,
+                &GrantReq {
+                    session: "big",
+                    tenant: "",
+                    class: crate::scheduler::engine::Class::Normal,
+                    run_start: true,
+                    warm: false,
+                    uncached_tokens: uncached_estimate(false, 400_000, 0),
+                    max_queue_s: None,
+                    run_id: "",
+                    fairness_group: "",
+                    no_kv_guard: false,
+                    max_tokens: 0,
+                }
+            ),
+            Some(true)
+        );
+        fn warm_run<'a>(session: &'a str, last_ctx: u64) -> GrantReq<'a> {
+            GrantReq {
+                session,
+                tenant: "",
+                class: crate::scheduler::engine::Class::Normal,
+                run_start: true,
+                warm: true,
+                uncached_tokens: uncached_estimate(true, 400_000, last_ctx),
+                max_queue_s: None,
+                run_id: "",
+                fairness_group: "",
+                no_kv_guard: false,
+                max_tokens: 0,
+            }
+        }
+        // Warm, but 10k new tokens: over the 2k floor, it joins the gate queue.
+        assert_eq!(
+            state.scheduler.grant(url, &warm_run("w-delta", 90_000)),
+            Some(false)
+        );
+        let stalls = state.scheduler.stalls(url);
+        assert!(
+            stalls
+                .iter()
+                .any(|(s, code, _)| s == "w-delta" && code == "prefill_gate"),
+            "the delta reached the gate: {stalls:?}"
+        );
+        // Warm with the prefix cached: 1.5k delta under the floor — the gate
+        // never sees it, and the free slot is granted.
+        assert_eq!(
+            state.scheduler.grant(url, &warm_run("w-cached", 98_500)),
+            Some(true),
+            "a cached prefix does not count against the gate twice"
+        );
     }
 
     #[test]
