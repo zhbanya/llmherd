@@ -1527,6 +1527,22 @@ mod tests {
     }
 
     #[test]
+    fn tool_calls_list_decides_hold() {
+        // Design D4: a non-empty tool_calls list holds the lease even when
+        // the finish reason says stop; the finish reason only decides when
+        // no list could be read; a plain stop body ends the run.
+        let stop_with_calls = br#"{"choices":[{"finish_reason":"stop","message":{"tool_calls":[{"function":{"name":"grep"}}]}}]}"#;
+        let (had, names) = crate::dispatcher::turn_had_tool_calls(stop_with_calls);
+        assert!(had && names == vec!["grep".to_string()]);
+        let finish_only = br#"{"choices":[{"finish_reason":"tool_calls","message":{"content":"x"}}]}"#;
+        let (had, names) = crate::dispatcher::turn_had_tool_calls(finish_only);
+        assert!(had && names.is_empty(), "the finish reason is the fallback");
+        let plain_stop = br#"{"choices":[{"finish_reason":"stop","message":{"content":"done"}}]}"#;
+        let (had, _) = crate::dispatcher::turn_had_tool_calls(plain_stop);
+        assert!(!had, "run end");
+    }
+
+    #[test]
     fn queue_max_overflows_to_429() {
         // Spec "Bounded yielding queue": while admission denies them, at most
         // `queue_max` yielding run starts wait; the overflow answers 429

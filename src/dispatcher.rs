@@ -3958,7 +3958,7 @@ fn request_max_tokens(body: &[u8]) -> u64 {
 /// "tool_calls"` is the fallback only when no list was read (a readable
 /// empty list with `finish_reason: "stop"` ends the run — and one with
 /// `tool_calls` still holds, the engine announced tools).
-fn turn_had_tool_calls(tail: &[u8]) -> (bool, Vec<String>) {
+pub(crate) fn turn_had_tool_calls(tail: &[u8]) -> (bool, Vec<String>) {
     let names = response_tool_names(tail);
     let had = !names.is_empty()
         || crate::metrics::parse_finish(tail) == Some(crate::metrics::Finish::ToolCalls);
@@ -9927,22 +9927,6 @@ mod tests {
         let trimmed = &body[..body.rfind("]}").unwrap() + 1];
         let tail_fields = format!("{},\"stream\":true,\"max_tokens\":512}}", trimmed);
         assert_eq!(last_message_is_tool_result(tail_fields.as_bytes()), Some(true));
-    }
-
-    #[test]
-    fn tool_calls_list_decides_hold() {
-        // Design D4: a non-empty tool_calls list holds the lease even when
-        // the finish reason says stop; the finish reason only decides when
-        // no list could be read; a plain stop body ends the run.
-        let stop_with_calls = br#"{"choices":[{"finish_reason":"stop","message":{"tool_calls":[{"function":{"name":"grep"}}]}}]}"#;
-        let (had, names) = turn_had_tool_calls(stop_with_calls);
-        assert!(had && names == vec!["grep".to_string()]);
-        let finish_only = br#"{"choices":[{"finish_reason":"tool_calls","message":{"content":"x"}}]}"#;
-        let (had, names) = turn_had_tool_calls(finish_only);
-        assert!(had && names.is_empty(), "the finish reason is the fallback");
-        let plain_stop = br#"{"choices":[{"finish_reason":"stop","message":{"content":"done"}}]}"#;
-        let (had, _) = turn_had_tool_calls(plain_stop);
-        assert!(!had, "run end");
     }
 
     #[test]
