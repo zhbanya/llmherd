@@ -844,7 +844,21 @@ impl SchedulerRegistry {
                     if waiting > st.engine.settings.queue_max as usize {
                         st.engine.queue.retain(|q| q.session != session);
                         st.stalls.remove(session);
+                        // The overflow session leaves no trace behind: drop
+                        // the map entry this grant created unless a lease,
+                        // a residency or another queue entry claims it.
+                        let claimed = st.engine.slots.iter().any(|sl| {
+                            sl.session.as_deref() == Some(session)
+                                || sl.resident.as_deref() == Some(session)
+                        }) || st.engine.queue.iter().any(|q| q.session == session);
+                        if !claimed {
+                            st.engine.sessions.remove(session);
+                        }
                         st.queue_full = Some(session.to_string());
+                        // The pass above may have granted OTHER sessions
+                        // inside this call — wake their holds before the
+                        // early return skips the tail's notify.
+                        rt.kicked.notify_waiters();
                         return None;
                     }
                 }
@@ -1595,20 +1609,20 @@ mod tests {
     fn queue_max_overflows_to_429() {
         // Spec "Bounded yielding queue": while admission denies them, at most
         // `queue_max` yielding run starts wait; the overflow answers 429
-        // immediately (the give-up signal) and never joins the queue.
+        // (the give-up signal) after the pass had its chance to dispatch.
         let r = reg();
         let mut s = r.settings();
         s.queue_max = 2;
         r.set_settings(s);
         assert_eq!(
-            r.sync_backend("http://e", Some(SchedulerMode::Lease), Some(1)),
+            r.sync_backend("http://e", Some(SchedulerMode::Lease), Some(2)),
             SchedulerKind::Lease
         );
-        fn lo<'a>(session: &'a str) -> GrantReq<'a> {
+        fn req<'a>(session: &'a str, class: Class) -> GrantReq<'a> {
             GrantReq {
                 session,
                 tenant: "",
-                class: Class::Low,
+                class,
                 run_start: true,
                 warm: false,
                 uncached_tokens: 0,
@@ -1619,36 +1633,38 @@ mod tests {
                 max_tokens: 0,
             }
         }
-        // The single slot is held busy (B > H): every low run start is denied
-        // admission and queues — until the bound is reached.
-        assert_eq!(
-            r.grant(
-                "http://e",
-                &GrantReq {
-                    session: "busy",
-                    tenant: "",
-                    class: Class::Normal,
-                    run_start: true,
-                    warm: false,
-                    uncached_tokens: 0,
-                    max_queue_s: None,
-                    run_id: "",
-                    fairness_group: "",
-                    no_kv_guard: false,
-                    max_tokens: 0,
-                }
-            ),
-            Some(true)
-        );
+        let lo = |session| req(session, Class::Low);
+        // Both slots are held busy: every low run start queues — until the
+        // bound is reached.
+        assert_eq!(r.grant("http://e", &req("busy", Class::Normal)), Some(true));
+        assert_eq!(r.grant("http://e", &req("busy2", Class::Normal)), Some(true));
         assert_eq!(r.grant("http://e", &lo("l1")), Some(false));
         assert_eq!(r.grant("http://e", &lo("l2")), Some(false));
         // The queue holds the two yielding waits; the third is the overflow.
         assert_eq!(r.grant("http://e", &lo("l3")), None, "overflow gives up");
         let rt = r.get("http://e").unwrap();
-        let st = rt.state.lock_or_recover();
-        assert_eq!(st.engine.queue.len(), 2, "l3 left the queue again");
-        drop(st);
+        {
+            let st = rt.state.lock_or_recover();
+            assert_eq!(st.engine.queue.len(), 2, "l3 left the queue again");
+            assert!(!st.engine.sessions.contains_key("l3"), "l3 leaves no trace");
+        }
         assert!(r.queue_full("http://e", "l3"), "the answer reads queue_full");
+        // The bound only bounds what the pass cannot dispatch: free both
+        // slots and the next low queues as a WAITER (the pass runs first and
+        // moves `l1`/`l2` onto the engine) — under the old pre-pass check it
+        // would have been answered 429 on arrival.
+        {
+            let mut st = rt.state.lock_or_recover();
+            for sl in st.engine.slots.iter_mut() {
+                sl.session = None;
+                sl.state = LeaseState::Free;
+            }
+        }
+        assert_eq!(r.grant("http://e", &lo("l4")), Some(false), "queued, not overflowed");
+        let st = rt.state.lock_or_recover();
+        assert_eq!(st.engine.queue.len(), 1, "the pass dispatched l1 and l2 first");
+        assert_eq!(st.engine.queue[0].session, "l4");
+        assert!(st.queue_full.is_none(), "a fresh queueing clears the marker");
     }
 
     #[test]
