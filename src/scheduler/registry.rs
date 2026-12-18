@@ -58,6 +58,10 @@ pub struct SchedulerState {
     /// The queue arrival a skip remembers, so a claimed retry keeps its
     /// place: `(session, run identity) → arrived_at`.
     pub skip_positions: HashMap<(String, String), Instant>,
+    /// The last queue-overflow session (`queue_max` bound, spec "Bounded
+    /// yielding queue"): the give-up answer reads this to label its stall
+    /// `queue_full` instead of the generic `engine_unavailable`.
+    pub queue_full: Option<String>,
     /// Completed tool waits per session and tool (the prediction's memory).
     pub waits: ToolWaitHistory,
     /// The open tool wait of a session: the tool names from the response
@@ -94,6 +98,7 @@ impl SchedulerState {
             waits: ToolWaitHistory::new(),
             wait_pending: HashMap::new(),
             stalls: HashMap::new(),
+            queue_full: None,
             waste: Waste::new(settings, Instant::now()),
             measured: EngineRates::new(),
         }
@@ -525,10 +530,6 @@ pub struct GrantReq<'a> {
     pub run_id: &'a str,
     /// The `X-Fairness-Group` claim (empty = the default group).
     pub fairness_group: &'a str,
-    /// The dispatch path decides run priorities
-    /// (`settings.scheduler.policy`; the only policy that ships is
-    /// `default`, any other name fails parsing). Kept for the config comment
-    /// block — the value itself lives beside it.
     /// The request's `max_tokens` reservation, 0 when unstated.
     pub max_tokens: u64,
     /// `X-No-Kv-Guard`: this pass skips the KV headroom rule for the request.
@@ -701,28 +702,6 @@ impl SchedulerRegistry {
                 st.stalls.remove(session);
                 true
             } else {
-            // The bounded yielding queue (spec "Bounded yielding queue"):
-            // while admission denies them, at most `queue_max` yielding run
-            // starts wait. One more never joins the queue — it answers 429
-            // under the give-up rules (the harness's give-up answer).
-            if req.class <= crate::scheduler::engine::Class::Low && req.run_start {
-                let waiting = st
-                    .engine
-                    .queue
-                    .iter()
-                    .filter(|q| {
-                        q.run_start
-                            && st
-                                .engine
-                                .sessions
-                                .get(&q.session)
-                                .is_some_and(|s| s.class <= crate::scheduler::engine::Class::Low)
-                    })
-                    .count();
-                if waiting >= st.engine.settings.queue_max as usize {
-                    return None;
-                }
-            }
             st.waste
                 .fold(&st.engine, throttle_waiters(&st.stalls), now);
             // The warm guess rides with the request: the completion scores it.
@@ -808,6 +787,7 @@ impl SchedulerRegistry {
                 }
             }
             if !st.engine.queue.iter().any(|q| q.session == sid) {
+                st.queue_full = None;
                 st.engine.queue.push_back(QueuedRequest {
                     session: sid.clone(),
                     tenant: if req.tenant.is_empty() {
@@ -840,7 +820,36 @@ impl SchedulerRegistry {
             }
             let mut sink = SinkRun::default();
             run_pass_state(st, &view, now, &mut sink);
-            sink.grants.contains(session)
+            if sink.grants.contains(session) {
+                true
+            } else {
+                // The bounded yielding queue (spec "Bounded yielding
+                // queue"): the bound applies to what the pass could not
+                // dispatch — at most `queue_max` yielding run starts wait
+                // while admission denies them. The overflow leaves the queue
+                // again and answers 429 under the give-up rules; enforcing
+                // after the pass keeps a just-freed slot honest.
+                if req.run_start && req.class <= crate::scheduler::engine::Class::Low {
+                    let waiting = st
+                        .engine
+                        .queue
+                        .iter()
+                        .filter(|q| {
+                            q.run_start
+                                && st.engine.sessions.get(&q.session).is_some_and(|s| {
+                                    s.class <= crate::scheduler::engine::Class::Low
+                                })
+                        })
+                        .count();
+                    if waiting > st.engine.settings.queue_max as usize {
+                        st.engine.queue.retain(|q| q.session != session);
+                        st.stalls.remove(session);
+                        st.queue_full = Some(session.to_string());
+                        return None;
+                    }
+                }
+                false
+            }
             }
         };
         rt.kicked.notify_waiters();
@@ -1133,6 +1142,14 @@ impl SchedulerRegistry {
                     .unwrap_or(0)
             })
             .unwrap_or(0)
+    }
+
+    /// Whether this session is the engine's last queue overflow — the input
+    /// for the give-up answer's `queue_full` stall label.
+    pub fn queue_full(&self, url: &str, session: &str) -> bool {
+        self.get(url).is_some_and(|rt| {
+            rt.state.lock_or_recover().queue_full.as_deref() == Some(session)
+        })
     }
 
     /// The session's scheduler state before this request (run-start
@@ -1629,8 +1646,9 @@ mod tests {
         assert_eq!(r.grant("http://e", &lo("l3")), None, "overflow gives up");
         let rt = r.get("http://e").unwrap();
         let st = rt.state.lock_or_recover();
-        assert_eq!(st.engine.queue.len(), 2, "l3 never joined the queue");
-        assert!(!st.engine.sessions.contains_key("l3"), "l3 never became a session");
+        assert_eq!(st.engine.queue.len(), 2, "l3 left the queue again");
+        drop(st);
+        assert!(r.queue_full("http://e", "l3"), "the answer reads queue_full");
     }
 
     #[test]

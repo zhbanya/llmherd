@@ -4126,10 +4126,12 @@ async fn lease_queue_hold(
                     .find(|(s, _, _)| s == session)
                     .map(|(_, code, _)| code)
                     .unwrap_or_else(|| {
-                        if grant.is_none() {
-                            "engine_unavailable".to_string()
-                        } else {
+                        if grant.is_some() {
                             "max_queue".to_string()
+                        } else if state.scheduler.queue_full(url, session) {
+                            "queue_full".to_string()
+                        } else {
+                            "engine_unavailable".to_string()
                         }
                     });
                 // `Retry-After` from the queue math: position plus the busy

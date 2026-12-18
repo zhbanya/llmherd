@@ -243,7 +243,7 @@ def scene_d(proxy, mock, rep):
     _ = (filler, others)
 
 
-# --------------------------------------------------------------- scene D ---
+# --------------------------------------------------------------- scene E ---
 
 def scene_e(proxy, mocks, rep):
     """H1 head-of-line: turns queued on a full lease engine own no fair
@@ -255,7 +255,7 @@ def scene_e(proxy, mocks, rep):
     wait_for(lambda: len([x for x in proxy.overview().get("backends", [])
                           if x.get("online")]) < 2, timeout=40)
     if not wait_lease_mode(proxy):
-        rep.check("scene D resolved to lease mode", False,
+        rep.check("scene E resolved to lease mode", False,
                   proxy.backend().get("scheduler"))
         return
     holders = []
@@ -339,7 +339,7 @@ def main():
     p2.stop()
     c.shutdown()
 
-    # Scene D: two 2-slot engines at slow-steal settings (H1 head-of-line).
+    # Scene E: two 2-slot engines at slow-steal settings (H1 head-of-line).
     sched_e = dict(SCHED, k_same=50, min_steal_s=30)
     e = M.boot(port=11979, slots=2, pool=20000, prefill_tps=5000, decode_tps=500,
                calls="/tmp/pin_e.calls.jsonl")
@@ -350,7 +350,7 @@ def main():
     if p3.start(60):
         scene_e(p3, (e, f), rep)
     else:
-        rep.check("scene D proxy booted", False, p3.tail(20))
+        rep.check("scene E proxy booted", False, p3.tail(20))
     p3.stop()
     e.shutdown()
     f.shutdown()

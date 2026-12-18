@@ -172,7 +172,10 @@ pub fn note_produced(engine: &mut Engine, session: &str) {
 /// stream whose client or upstream died without the disconnect path firing —
 /// a `top` one would throttle the engine forever. Park it (resident KV kept).
 /// A turn that produced output, or one still inside the window, is untouched:
-/// while ACTIVE leases are healthy this never fires.
+/// while ACTIVE leases are healthy this never fires. The bound covers a turn
+/// that never answered at all: the first upstream byte stands it down for
+/// good — a stream that goes silent mid-response is the stream read's timeout,
+/// not this net's case (spec "Stale run bound covers silence only").
 pub fn expire_stale_runs(engine: &mut Engine, now: Instant) -> Vec<usize> {
     let bound = engine.settings.stale_run_timeout_s;
     let stale: Vec<usize> = engine
