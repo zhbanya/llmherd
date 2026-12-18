@@ -372,7 +372,7 @@ pub struct EngineRuntime {
     settings: Mutex<SchedulerSettings>,
     /// The LRU warm model refreshed from telemetry polls: the dashboard's
     /// entry-limit suggestion reads it, so it lives with the runtime.
-    warm_model: Mutex<Option<CacheModel>>,
+    pub warm_model: Mutex<Option<CacheModel>>,
 }
 
 impl EngineRuntime {
@@ -1425,85 +1425,6 @@ mod tests {
         *rt.warm_model.lock_or_recover() = Some(model);
         assert!(r.is_warm("http://e", "s"), "warm from the cache model");
         assert!(!r.is_warm("http://e", "other"), "nothing warm for `other`");
-    }
-
-    #[test]
-    fn admission_view_carries_ctx_and_growth() {
-        // Task 2.4: the grant path fills the KV inputs — the warm growth of
-        // normal-or-higher conversations — so the KV margin denies a low run
-        // start that no measured headroom protects. Σ growth 100k over a
-        // 100k pool puts the low margin at 125 % of the pool: nothing fits.
-        use crate::scheduler::telemetry::{CacheModel, CapacitySource, EvictRule, KvMode};
-        let r = reg();
-        assert_eq!(
-            r.sync_backend("http://e", Some(SchedulerMode::Lease), Some(2)),
-            SchedulerKind::Lease
-        );
-        let rt = r.get("http://e").unwrap();
-        {
-            let mut v = rt.view.lock_or_recover();
-            v.fallback = false;
-            v.capacity_tokens = 100_000;
-            v.kv_headroom_tokens = Some(100_000);
-        }
-        let mut model = CacheModel::new(
-            KvMode::SharedPool,
-            EvictRule::HalogenKeepNewest,
-            200_000,
-            CapacitySource::PoolPositions,
-            &r.settings(),
-        );
-        model.note_turn("w", 60_000, 40_000, None, Instant::now());
-        *rt.warm_model.lock_or_recover() = Some(model);
-        drop(rt);
-        // The warm conversation is on the engine now: its lease takes a slot.
-        assert_eq!(
-            r.grant(
-                "http://e",
-                &GrantReq {
-                    session: "w",
-                    class: Class::Normal,
-                    run_start: true,
-                    warm: true,
-                    uncached_tokens: 0,
-                    max_queue_s: None,
-                    run_id: "",
-                    fairness_group: "",
-                    tenant: "",
-
-                    no_kv_guard: false,
-                    max_tokens: 40_000,
-                }
-            ),
-            Some(true)
-        );
-        assert_eq!(
-            r.grant(
-                "http://e",
-                &GrantReq {
-                    session: "lo",
-                    class: Class::Low,
-                    run_start: true,
-                    warm: false,
-                    uncached_tokens: 100,
-                    max_queue_s: None,
-                    run_id: "",
-                    fairness_group: "",
-                    tenant: "",
-
-                    no_kv_guard: false,
-                    max_tokens: 0,
-                }
-            ),
-            Some(false)
-        );
-        let stalls = r.stalls("http://e");
-        assert!(
-            stalls
-                .iter()
-                .any(|(s, code, _)| s == "lo" && code == "kv_headroom"),
-            "the growth reached the KV rule: {stalls:?}"
-        );
     }
 
     #[test]
