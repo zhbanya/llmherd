@@ -184,6 +184,13 @@ pub trait PassHooks {
     fn prefill_gate(&mut self, _engine: &Engine, _req: &QueuedRequest, _class: Class) -> Gate {
         Gate::Pass
     }
+
+    /// The prefill rate in tokens/s that `T_stall` costs tokens at: the
+    /// engine's measured rate once the completion path has fed one, the seed
+    /// otherwise (spec "Event-driven scheduling pass").
+    fn prefill_rate(&self) -> f64 {
+        SEED_PREFILL_TOK_S
+    }
 }
 
 /// All hooks at their defaults: top/admission/gate stages not built yet allow.
@@ -319,21 +326,28 @@ pub fn rank_key(
     engine: &Engine,
     req: &QueuedRequest,
     now: Instant,
-) -> (u8, bool, bool, bool, u64, Instant) {
+) -> (i32, bool, bool, bool, u64, Instant) {
     let class = engine
         .sessions
         .get(&req.session)
         .map(|s| s.class)
         .unwrap_or(Class::Normal);
-    // A starved `low` boosted at run start ranks one class higher (the level
+    // The level term is the run's stored decision (task 2.5) — a decision
+    // above the class table ranks above it, one below ranks under it. A
+    // starved `low` boosted at run start ranks one class higher (the level
     // table's "boosted low 200"); the ledger still charges the unboosted
     // group (spec "Fairness among lease-mode tenants").
-    let class = crate::scheduler::admit::boosted_class(class, req.boosted);
+    let level = engine.decision_level(&req.session)
+        + if req.boosted && class == Class::Low {
+            crate::scheduler::policy::LEVEL_STEP
+        } else {
+            0
+        };
     let half = engine.settings.fair_half_life_s as f64;
     let usage = (ledger.share(&req.tenant, &req.fairness_group, now, half) * 1_000_000.0)
         .clamp(0.0, u64::MAX as f64) as u64;
     (
-        u8::MAX - class.level(),
+        -level,
         !req.reclaim,
         !req.mid_run,
         !req.warm,
@@ -412,7 +426,10 @@ pub fn schedule(
         return out;
     }
 
-    let stall_fn = default_stall;
+    // T_stall costs tokens at the engine's prefill rate: the measured one
+    // once observed, the seed until then (hooks::prefill_rate).
+    let stall_rate = hooks.prefill_rate().max(1.0);
+    let stall_fn = |tokens: f64| tokens / stall_rate;
     let mut queue: Vec<QueuedRequest> = engine.queue.drain(..).collect();
 
     // 5. Lease holders' turns go straight through, subject only to top
@@ -444,7 +461,7 @@ pub fn schedule(
 
     // 6. Rank the remaining queue and walk it in order: a cheaper request may
     //    take a slot the pricier one may not.
-    let mut keyed: Vec<(u8, bool, bool, bool, u64, Instant, QueuedRequest)> = rest
+    let mut keyed: Vec<(i32, bool, bool, bool, u64, Instant, QueuedRequest)> = rest
         .drain(..)
         .map(|mut req| {
             // The starvation boost is decided before ranking: a starved run
@@ -695,7 +712,8 @@ fn grant(
     if engine.slots[slot].state == LeaseState::Held
         && engine.slots[slot].session.as_deref() != Some(req.session.as_str())
     {
-        let stall_fn = default_stall;
+        let stall_rate = hooks.prefill_rate().max(1.0);
+        let stall_fn = move |tokens: f64| tokens / stall_rate;
         // The queue path reached here through finding, which already ran the
         // steal test; re-running it only settles the borrow bookkeeping. A
         // holder returning to its own HELD lease takes it directly.
@@ -827,7 +845,7 @@ mod tests {
         engine
     }
 
-    #[derive(Default)]
+    #[derive(Default, Debug)]
     struct VecSink {
         dispatched: Vec<(String, usize)>,
         stalls: Vec<(String, String)>,
@@ -1245,5 +1263,73 @@ mod tests {
         engine.sessions.get_mut("lo").unwrap().last_run_start = None;
         apply_starvation_boost(&mut engine, &mut fresh, Class::Low, t);
         assert!(!fresh.boosted, "a first run is not boosted");
+    }
+
+    #[test]
+    fn steal_test_uses_measured_rate() {
+        // Task 2.2: the steal test costs the victim's re-prefill at the
+        // engine's prefill rate. A slow measured rate makes the 5k-token
+        // re-prefill (50 s) outgrow the hold's 30 s predicted return — the
+        // lease stands. The seed rate (1000) reads 5 s, and the steal passes.
+        struct RateHooks(f64);
+        impl PassHooks for RateHooks {
+            fn prefill_rate(&self) -> f64 {
+                self.0
+            }
+        }
+        let t = t0();
+        let build = || {
+            let s = crate::scheduler::config::SchedulerSettings {
+                k_same: 5,
+                min_steal_s: 1,
+                ..Default::default()
+            };
+            let mut engine = Engine::new("http://e", 1, &s);
+            add(&mut engine, "v", Class::Normal);
+            add(&mut engine, "n", Class::Normal);
+            lease::dispatch_turn(&mut engine, 0, "v", t);
+            lease::hold_for_tools(&mut engine, 0, t, 600.0, 30.0);
+            engine.sessions.get_mut("v").unwrap().ctx_tokens = 5_000;
+            engine.queue.push_back(req("n", t));
+            engine
+        };
+        // Measured slow rate: 5000 / 100 = 50 s stall > the 30 s hold back.
+        let mut engine = build();
+        let mut sink = VecSink::default();
+        run(&mut engine, &mut RateHooks(100.0), t, &mut sink);
+        assert!(sink.dispatched.is_empty(), "a slow rate protects the hold: {sink:?}");
+        assert_eq!(sink.stalls.first().map(|(_, c)| c.as_str()), Some("slot_held_for_return"));
+        // Seed rate: 5000 / 1000 = 5 s; 5·5 + 1 < 30, so the steal fires.
+        let mut engine = build();
+        let mut sink = VecSink::default();
+        run(&mut engine, &mut RateHooks(1000.0), t, &mut sink);
+        assert_eq!(sink.dispatched, vec![("n".to_string(), 0)], "the steal used the rate");
+    }
+
+    #[test]
+    fn ranking_uses_decision_level() {
+        // Task 2.5: the rank key's level term is the run's stored decision,
+        // not the class field — a decision above `top`'s table ranks ahead
+        // of a `top` request; the bare class cannot do that.
+        let s = crate::scheduler::config::SchedulerSettings::default();
+        use crate::scheduler::policy::PriorityPolicy;
+        let mut engine = eng(4);
+        add(&mut engine, "t", Class::Top);
+        add(&mut engine, "v", Class::Normal);
+        let policy = crate::scheduler::policy::DefaultPolicy::new(&s);
+        let mut d =
+            policy.decide(&crate::scheduler::policy::PolicyContext::for_class(Class::Normal));
+        d.level = 450; // a tenant tier between `high` and `top`
+        let mut run = crate::scheduler::engine::Run::new(t0(), 0.0, false);
+        run.decision = Some(d);
+        engine.sessions.get_mut("v").unwrap().run = Some(run);
+        let now = t0();
+        let mut ledger = FairnessLedger::new();
+        let v = rank_key(&mut ledger, &engine, &req("v", now), now).0;
+        let t = rank_key(&mut ledger, &engine, &req("t", now), now).0;
+        assert!(
+            v < t,
+            "the VIP decision ranks ahead of the bare `top` class: {v} vs {t}"
+        );
     }
 }

@@ -684,7 +684,13 @@ pub fn find_slot(
             .hard_deadline
             .map(|d| d <= now)
             .unwrap_or(true);
-        if past_grace || class.level() < r_class.level() {
+        // Within grace only a strictly lower LEVEL may take the park: the
+        // stored run decisions compare, not the class field (task 2.5).
+        let victim_level = s
+            .session
+            .as_deref()
+            .map_or_else(|| (class.level() as i32) * 100, |id| engine.decision_level(id));
+        if past_grace || victim_level < engine.decision_level(requester) {
             parked.push((class, s.state_since.unwrap_or(now), s.index));
         }
     }

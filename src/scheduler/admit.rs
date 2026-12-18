@@ -412,8 +412,9 @@ fn select_and_evict(
     if need == 0 || *budget == 0 || !engine.eviction_budget_left(now) {
         return;
     }
-    // (slot, class, in tool wait, ctx tokens, last run start, state age)
-    let mut victims: Vec<(usize, Class, bool, u64, Instant, Instant)> = Vec::new();
+    // (slot, level, in tool wait, ctx tokens, last run start, state age) —
+    // levels are the stored run decisions, not the class field (task 2.5).
+    let mut victims: Vec<(usize, i32, bool, u64, Instant, Instant)> = Vec::new();
     for sl in engine.slots.iter() {
         if sl.state == LeaseState::Free {
             continue;
@@ -434,6 +435,11 @@ fn select_and_evict(
             }
         }
         let state_since = sl.state_since.unwrap_or(now);
+        let level = sl
+            .session
+            .as_deref()
+            .map(|id| engine.decision_level(id))
+            .unwrap_or_else(|| (class.level() as i32) * 100);
         let run_start = sl
             .session
             .as_ref()
@@ -443,7 +449,7 @@ fn select_and_evict(
             .unwrap_or(state_since);
         victims.push((
             sl.index,
-            class,
+            level,
             sl.state == LeaseState::Held,
             sl.ctx_tokens,
             run_start,
@@ -456,8 +462,7 @@ fn select_and_evict(
     // Spec "Victim order": lowest class; within a class prefer a tool wait,
     // then the smallest context, then the latest run start.
     victims.sort_by(|a, b| {
-        a.1.level()
-            .cmp(&b.1.level())
+        a.1.cmp(&b.1)
             .then(b.2.cmp(&a.2))
             .then(a.3.cmp(&b.3))
             .then(b.4.cmp(&a.4))

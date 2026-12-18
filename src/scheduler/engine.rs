@@ -691,6 +691,26 @@ impl Engine {
         self.signals.b_hi
     }
 
+    /// The level a comparison for this session uses: its run's stored policy
+    /// decision level — decisions, not raw classes, are what rank, evict and
+    /// take (spec "Rules that make the policy authoritative") — falling back
+    /// to the class table when no decision stands.
+    pub fn decision_level(&self, session: &str) -> i32 {
+        self.sessions
+            .get(session)
+            .and_then(|s| s.run.as_ref())
+            .and_then(|r| r.decision.as_ref())
+            .map(|d| d.level)
+            .unwrap_or_else(|| {
+                crate::scheduler::policy::class_level(
+                    self.sessions
+                        .get(session)
+                        .map(|s| s.class)
+                        .unwrap_or(Class::Normal),
+                )
+            })
+    }
+
     /// `L_short`.
     pub fn l_short(&self) -> f64 {
         self.signals.l_short()

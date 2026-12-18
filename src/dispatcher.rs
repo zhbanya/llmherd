@@ -3917,6 +3917,42 @@ fn response_tool_names(tail: &[u8]) -> Vec<String> {
     names
 }
 
+/// The request's asked-for output bound: `max_tokens`, the OpenAI alias
+/// `max_completion_tokens`, or Ollama's `num_predict` — whichever key the
+/// body carries first. Absent or negative (`-1` = unlimited) reads 0: an
+/// unstated bound reserves nothing.
+fn request_max_tokens(body: &[u8]) -> u64 {
+    for key in [
+        b"\"max_tokens\"".as_slice(),
+        b"\"max_completion_tokens\"".as_slice(),
+        b"\"num_predict\"".as_slice(),
+    ] {
+        let Some(k) = body.windows(key.len()).position(|w| w == key) else {
+            continue;
+        };
+        let mut rest = &body[k + key.len()..];
+        let Some(colon) = rest.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        rest = &rest[colon + 1..];
+        rest = &rest[..rest.iter().position(|&b| !matches!(b, b' ' | b'\t')).unwrap_or(0)];
+        let negative = rest.first() == Some(&b'-');
+        if negative {
+            rest = &rest[1..];
+        }
+        let end = rest.iter().position(|&b| !b.is_ascii_digit()).unwrap_or(rest.len());
+        if end == 0 || negative {
+            continue;
+        }
+        if let Ok(s) = std::str::from_utf8(&rest[..end])
+            && let Ok(n) = s.parse::<u64>()
+        {
+            return n;
+        }
+    }
+    0
+}
+
 /// Whether a turn ends in a tool wait (design D4, spec "Slot lease state
 /// machine"): a non-empty `tool_calls` list decides; `finish_reason:
 /// "tool_calls"` is the fallback only when no list was read (a readable
@@ -4000,6 +4036,7 @@ async fn lease_queue_hold(
             run_id,
             fairness_group,
             no_kv_guard,
+            max_tokens: request_max_tokens(&task.body),
         });
         // Give-up inputs: the registry says the request is past its own
         // `X-Max-Queue-Seconds` (unboosted), or the engine left lease mode.
@@ -5360,6 +5397,10 @@ pub async fn run_worker(state: Arc<AppState>) {
                         // The real prompt count arrives with the response usage;
                         // this rough estimate is what capacity can size by now.
                         let est_prompt_tokens = (task.body.len() / 4) as u64;
+                        // The asked-for output bound travels to the lease
+                        // scheduler at completion: capture it before the
+                        // body moves into the upstream request.
+                        let max_tokens_bound = request_max_tokens(&task.body);
                         // The audit gets this round once it is over. Cloning the
                         // body is a refcount bump (it goes to the backend whole);
                         // judging it happens later, off this task.
@@ -5697,16 +5738,20 @@ pub async fn run_worker(state: Arc<AppState>) {
                                             // and this turn's decode rate.
                                             let cached = usage
                                                 .and_then(|u| u.prompt_eval.map(|pe| u.prompt.saturating_sub(pe)));
-                                            let dec = usage.and_then(|u| {
-                                                u.gen_secs.filter(|g| *g > 0.0).map(|g| u.completion as f64 / g)
-                                            });
+                                            let gen_tokens =
+                                                usage.map_or(live_tokens, |u| u.completion);
+                                            let gen_secs = usage
+                                                .and_then(|u| u.gen_secs)
+                                                .filter(|g| *g > 0.0);
                                             state_clone.scheduler.note_completion(
                                                 &backend_url,
                                                 sess,
                                                 usage.map_or(0, |u| u.prompt),
                                                 cached,
                                                 usage.and_then(|u| u.prompt_secs),
-                                                dec,
+                                                gen_tokens,
+                                                gen_secs,
+                                                max_tokens_bound,
                                             );
                                         }
                                         if client_disconnected {
@@ -9819,11 +9864,11 @@ mod tests {
             run_id: "",
             fairness_group: "",
             no_kv_guard: false,
-        };
+            max_tokens: 0, };
         assert_eq!(state.scheduler.grant("http://sched-e:8080", &g), Some(true));
         // Two measured turns: the second re-reads half of the seen prefix.
-        state.scheduler.note_completion("http://sched-e:8080", "s1", 60_000, Some(60_000), Some(10.0), None);
-        state.scheduler.note_completion("http://sched-e:8080", "s1", 60_000, Some(30_000), Some(40.0), None);
+        state.scheduler.note_completion("http://sched-e:8080", "s1", 60_000, Some(60_000), Some(10.0), 500, Some(2.5), 4096);
+        state.scheduler.note_completion("http://sched-e:8080", "s1", 60_000, Some(30_000), Some(40.0), 800, Some(4.0), 4096);
         let text = crate::metrics::render(&state);
         for want in [
             "llmherd_waste_tokens{engine=\"sched-e:8080\",class=\"normal\",kind=\"reprefill\",window=\"15m\"} 30000",
@@ -9925,7 +9970,7 @@ mod tests {
             run_id: "",
             fairness_group: "",
             no_kv_guard: false,
-        };
+            max_tokens: 0, };
         assert_eq!(state.scheduler.grant(&url, &s0), Some(true));
         let _rx = enqueue_qwen_request(&state);
         let worker = tokio::spawn(run_worker(state.clone()));

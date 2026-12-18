@@ -28,7 +28,7 @@ use crate::scheduler::pass::{
 };
 use crate::scheduler::predict::{self, ToolWaitHistory, WaitEnd};
 use crate::scheduler::telemetry::{
-    CacheModel, EngineTelemetry, EvictRule, KvMode, SEED_PREFILL_TOK_S,
+    CacheModel, EngineRates, EngineTelemetry, EvictRule, KvMode, SEED_PREFILL_TOK_S,
 };
 use crate::scheduler::top::TopControl;
 use crate::scheduler::waste::{self, Cause, TurnFacts, Waste};
@@ -67,6 +67,11 @@ pub struct SchedulerState {
     /// Waste accounting (spec `waste-metrics`): re-prefill and reservation
     /// waste, companions and export numbers.
     pub waste: Waste,
+    /// Rates measured by the completion path (spec "Event-driven scheduling
+    /// pass"): prefill from prompt tokens over prompt seconds, decode from
+    /// generated tokens over generation seconds. They take precedence over
+    /// the polled view's rate once anything has been observed.
+    pub measured: EngineRates,
 }
 
 impl SchedulerState {
@@ -82,6 +87,7 @@ impl SchedulerState {
             wait_pending: HashMap::new(),
             stalls: HashMap::new(),
             waste: Waste::new(settings, Instant::now()),
+            measured: EngineRates::new(),
         }
     }
 }
@@ -94,6 +100,8 @@ struct ProdHooks<'a> {
     waste: &'a mut Waste,
     adm: Admission,
     gate: &'a mut PrefillGate,
+    /// The engine's prefill rate for gate stall costs: measured first.
+    prefill_rate: f64,
 }
 
 impl PassHooks for ProdHooks<'_> {
@@ -153,10 +161,55 @@ impl PassHooks for ProdHooks<'_> {
         req: &QueuedRequest,
         class: crate::scheduler::engine::Class,
     ) -> crate::scheduler::pass::Gate {
-        let rate = SEED_PREFILL_TOK_S;
+        let rate = self.prefill_rate;
         self.gate
             .check(engine, req, class, Instant::now(), &|t| t / rate)
     }
+
+    fn prefill_rate(&self) -> f64 {
+        self.prefill_rate
+    }
+}
+
+/// The classes one admission would make the engine forget (task 2.4): the
+/// requester's reservation does not fit the measured headroom, so the model
+/// evicts its LRU entries, in its own order, until the reservation fits.
+/// The KV rule's LRU escape checks these classes (spec "KV headroom
+/// margin"). `Vec::new()` when nothing must go or the headroom is unknown.
+fn forget_plan(
+    model: &CacheModel,
+    engine: &Engine,
+    requester: &str,
+    view: &AdmissionView,
+) -> Vec<crate::scheduler::engine::Class> {
+    let Some(headroom) = view.kv_headroom_tokens else {
+        return Vec::new();
+    };
+    let reserve = view.ctx_tokens.saturating_add(view.max_tokens);
+    if reserve == 0 || headroom >= reserve {
+        return Vec::new();
+    }
+    let mut deficit = reserve - headroom;
+    let mut classes = Vec::new();
+    // `warm()` lists most-recently-used first; the model forgets at the tail.
+    let lru: Vec<&_> = model.warm().collect();
+    for e in lru.into_iter().rev() {
+        if e.session == requester {
+            continue;
+        }
+        classes.push(
+            engine
+                .sessions
+                .get(&e.session)
+                .map(|s| s.class)
+                .unwrap_or(crate::scheduler::engine::Class::Normal),
+        );
+        deficit = deficit.saturating_sub(e.reservation());
+        if deficit == 0 {
+            break;
+        }
+    }
+    classes
 }
 
 /// The KV/rate reading admission runs on, refreshed from telemetry.
@@ -246,6 +299,12 @@ fn run_pass_state(
         waste: &mut st.waste,
         adm: Admission::new(view.clone()),
         gate: &mut st.gate,
+        // Measured completion rate first, the polled view's rate until then.
+        prefill_rate: if st.measured.prefill_measured() {
+            st.measured.prefill_rate()
+        } else {
+            view.prefill_tok_s
+        },
     };
     let out = schedule(&mut st.engine, &mut st.ledger, &mut hooks, now, sink);
     st.stalls = out
@@ -437,6 +496,12 @@ pub struct GrantReq<'a> {
     pub run_id: &'a str,
     /// The `X-Fairness-Group` claim (empty = the default group).
     pub fairness_group: &'a str,
+    /// The dispatch path decides run priorities
+    /// (`settings.scheduler.policy`; the only policy that ships is
+    /// `default`, any other name fails parsing). Kept for the config comment
+    /// block — the value itself lives beside it.
+    /// The request's `max_tokens` reservation, 0 when unstated.
+    pub max_tokens: u64,
     /// `X-No-Kv-Guard`: this pass skips the KV headroom rule for the request.
     pub no_kv_guard: bool,
 }
@@ -602,6 +667,34 @@ impl SchedulerRegistry {
             st.waste.note_guess(session, req.warm);
             let mut view = view;
             view.no_kv_guard = req.no_kv_guard;
+            // Measured KV inputs (task 2.4, design D2): the session's last
+            // context (a cold prompt's size stands in), the request's own
+            // reservation, the warm growth the margin protects, and the
+            // classes this admission would displace.
+            let known_ctx = st
+                .engine
+                .sessions
+                .get(session)
+                .map(|s| s.ctx_tokens)
+                .unwrap_or(0);
+            view.ctx_tokens = known_ctx.max(if req.warm { 0 } else { req.uncached_tokens });
+            view.max_tokens = req.max_tokens;
+            {
+                let wm = rt.warm_model.lock_or_recover();
+                if let Some(model) = wm.as_ref() {
+                    view.warm_growth_high = model
+                        .warm()
+                        .filter(|e| {
+                            st.engine
+                                .sessions
+                                .get(&e.session)
+                                .is_some_and(|s| s.class.is_normal_or_higher())
+                        })
+                        .map(|e| e.reservation())
+                        .sum::<u64>() as f64;
+                    view.forget_classes = forget_plan(model, &st.engine, session, &view);
+                }
+            }
             st.engine.session_mut(session, req.class);
             let sid = session.to_string();
             {
@@ -625,6 +718,29 @@ impl SchedulerRegistry {
                 .get_mut(&sid)
                 .expect("session exists")
                 .note_request(now, 0.0, req.warm);
+            // The run's policy decision is fixed at run start (task 2.5,
+            // design D2): rank, eviction, steal and gate bypass compare the
+            // decision's fields from here on, not the bare class.
+            if req.run_start {
+                use crate::scheduler::policy::PriorityPolicy;
+                let policy = crate::scheduler::policy::policy_by_name(
+                    &st.engine.settings.policy,
+                    &st.engine.settings,
+                )
+                .unwrap_or_else(|_| {
+                    crate::scheduler::policy::DefaultPolicy::new(&st.engine.settings)
+                });
+                let d =
+                    policy.decide(&crate::scheduler::policy::PolicyContext::for_class(req.class));
+                if let Some(run) = st
+                    .engine
+                    .sessions
+                    .get_mut(&sid)
+                    .and_then(|s| s.run.as_mut())
+                {
+                    run.decision = Some(d);
+                }
+            }
             if !st.engine.queue.iter().any(|q| q.session == sid) {
                 st.engine.queue.push_back(QueuedRequest {
                     session: sid.clone(),
@@ -641,7 +757,14 @@ impl SchedulerRegistry {
                     max_queue_s: req.max_queue_s,
                     reclaim: false,
                     uncached_tokens: req.uncached_tokens,
-                    bypass_prefill_gate: req.class == crate::scheduler::engine::Class::Top,
+                    bypass_prefill_gate: st
+                        .engine
+                        .sessions
+                        .get(&sid)
+                        .and_then(|s| s.run.as_ref())
+                        .and_then(|r| r.decision.as_ref())
+                        .map(|d| d.capabilities.bypass_prefill_gate)
+                        .unwrap_or(req.class == crate::scheduler::engine::Class::Top),
                     boosted: false,
                 });
             }
@@ -896,9 +1019,24 @@ impl SchedulerRegistry {
     /// dispatcher seam).
     pub fn is_warm(&self, url: &str, session: &str) -> bool {
         self.get(url).is_some_and(|rt| {
-            rt.state
-                .lock_or_recover()
+            let st = rt.state.lock_or_recover();
+            let slot = st
                 .engine
+                .sessions
+                .get(session)
+                .and_then(|s| s.slot);
+            // Cache telemetry answers first (task 2.3): the LRU warm model
+            // knows what the shared pool actually holds. Slot residency is
+            // the fallback where no cache telemetry exists (no `/cache`, so
+            // the fallback view stands).
+            let warm = rt.warm_model.lock_or_recover();
+            if !rt.view.lock_or_recover().fallback
+                && let Some(m) = warm.as_ref()
+            {
+                return m.is_warm(session, slot);
+            }
+            drop(warm);
+            st.engine
                 .slots
                 .iter()
                 .any(|s| s.resident.as_deref() == Some(session))
@@ -984,6 +1122,7 @@ impl SchedulerRegistry {
     /// the engine reports none — the fallback estimate applies), the measured
     /// prefill seconds and this turn's decode rate. No-op for unknown engines
     /// and for turns with no prompt count.
+    #[allow(clippy::too_many_arguments)] // one completion's fact sheet
     pub fn note_completion(
         &self,
         url: &str,
@@ -991,7 +1130,9 @@ impl SchedulerRegistry {
         prompt: u64,
         cached_hit: Option<u64>,
         prompt_secs: Option<f64>,
-        decode_rate: Option<f64>,
+        completion: u64,
+        gen_secs: Option<f64>,
+        max_tokens: u64,
     ) {
         if prompt == 0 {
             return;
@@ -1002,12 +1143,40 @@ impl SchedulerRegistry {
         let rate = rt.view.lock_or_recover().prefill_tok_s;
         let now = Instant::now();
         let mut st = rt.state.lock_or_recover();
+        let decode_rate = gen_secs
+            .filter(|g| *g > 0.0)
+            .map(|g| completion as f64 / g);
         let class = st
             .engine
             .sessions
             .get(session)
             .map(|s| s.class)
             .unwrap_or(crate::scheduler::engine::Class::Normal);
+        // Rates (task 2.1, spec "Event-driven scheduling pass"): prefill
+        // from the uncached prompt over its seconds, decode from the
+        // generated tokens over the generation seconds at the turn's stream
+        // count. A turn without the timing pair teaches nothing.
+        let uncached = prompt.saturating_sub(cached_hit.unwrap_or(0));
+        if uncached > 0
+            && let Some(ps) = prompt_secs.filter(|s| *s > 0.0)
+        {
+            st.measured.observe_prefill(uncached as f64, ps);
+        }
+        if completion > 0
+            && let Some(gs) = gen_secs.filter(|g| *g > 0.0)
+        {
+            let streams = st.engine.b_act().max(1);
+            st.measured.observe_decode(streams, completion as f64, gs);
+        }
+        // Warm model (task 2.3): the completion teaches the cache model the
+        // turn's context and its asked-for reservation.
+        {
+            let slot = st.engine.sessions.get(session).and_then(|s| s.slot);
+            let mut wm = rt.warm_model.lock_or_recover();
+            if let Some(m) = wm.as_mut() {
+                m.note_turn(session, prompt.saturating_add(completion), max_tokens, slot, now);
+            }
+        }
         st.waste.observe_turn(&TurnFacts {
             now,
             session,
@@ -1034,6 +1203,141 @@ mod tests {
     }
 
     #[test]
+    fn note_completion_feeds_engine_rates() {
+        // Task 2.1: the completion path feeds the engine's rate meters —
+        // prefill from the uncached prompt over its seconds, decode from the
+        // generated pair at the turn's stream count.
+        use crate::scheduler::telemetry::SEED_PREFILL_TOK_S;
+        let r = reg();
+        assert_eq!(
+            r.sync_backend("http://e", Some(SchedulerMode::Lease), Some(2)),
+            SchedulerKind::Lease
+        );
+        r.note_completion(
+            "http://e",
+            "s",
+            50_000,
+            Some(10_000),
+            Some(25.0),
+            500,
+            Some(2.5),
+            4096,
+        );
+        let rt = r.get("http://e").unwrap();
+        let st = rt.state.lock_or_recover();
+        assert!(st.measured.prefill_measured());
+        // 40k uncached over 25 s is 1600 tok/s; one EMA step above the seed.
+        let p = st.measured.prefill_rate();
+        assert!(p > SEED_PREFILL_TOK_S && p < 1600.0, "prefill moved: {p}");
+        assert!(st.measured.decode_measured(1), "the decode meter turned measured");
+    }
+
+    #[test]
+    fn warm_from_cache_model_not_residency() {
+        // Task 2.3: with cache telemetry the LRU warm model answers warmth;
+        // slot residency is only the fallback without cache telemetry.
+        use crate::scheduler::telemetry::{CapacitySource, CacheModel, EvictRule, KvMode};
+        let r = reg();
+        assert_eq!(
+            r.sync_backend("http://e", Some(SchedulerMode::Lease), Some(2)),
+            SchedulerKind::Lease
+        );
+        let rt = r.get("http://e").unwrap();
+        // No cache telemetry (the fallback view stands): residency answers.
+        rt.state.lock_or_recover().engine.slots[0].resident = Some("s".to_string());
+        assert!(r.is_warm("http://e", "s"), "the residency fallback stands");
+        // Cache telemetry arrives (a halogen engine): the model decides now.
+        // `s` is resident nowhere, but its last turn is inside the window.
+        rt.view.lock_or_recover().fallback = false;
+        let mut model = CacheModel::new(
+            KvMode::SharedPool,
+            EvictRule::HalogenKeepNewest,
+            200_000,
+            CapacitySource::PoolPositions,
+            &r.settings(),
+        );
+        model.note_turn("s", 30_000, 4096, None, Instant::now());
+        *rt.warm_model.lock_or_recover() = Some(model);
+        assert!(r.is_warm("http://e", "s"), "warm from the cache model");
+        assert!(!r.is_warm("http://e", "other"), "nothing warm for `other`");
+    }
+
+    #[test]
+    fn admission_view_carries_ctx_and_growth() {
+        // Task 2.4: the grant path fills the KV inputs — the warm growth of
+        // normal-or-higher conversations — so the KV margin denies a low run
+        // start that no measured headroom protects. Σ growth 100k over a
+        // 100k pool puts the low margin at 125 % of the pool: nothing fits.
+        use crate::scheduler::telemetry::{CacheModel, CapacitySource, EvictRule, KvMode};
+        let r = reg();
+        assert_eq!(
+            r.sync_backend("http://e", Some(SchedulerMode::Lease), Some(2)),
+            SchedulerKind::Lease
+        );
+        let rt = r.get("http://e").unwrap();
+        {
+            let mut v = rt.view.lock_or_recover();
+            v.fallback = false;
+            v.capacity_tokens = 100_000;
+            v.kv_headroom_tokens = Some(100_000);
+        }
+        let mut model = CacheModel::new(
+            KvMode::SharedPool,
+            EvictRule::HalogenKeepNewest,
+            200_000,
+            CapacitySource::PoolPositions,
+            &r.settings(),
+        );
+        model.note_turn("w", 60_000, 40_000, None, Instant::now());
+        *rt.warm_model.lock_or_recover() = Some(model);
+        drop(rt);
+        // The warm conversation is on the engine now: its lease takes a slot.
+        assert_eq!(
+            r.grant(
+                "http://e",
+                &GrantReq {
+                    session: "w",
+                    class: Class::Normal,
+                    run_start: true,
+                    warm: true,
+                    uncached_tokens: 0,
+                    max_queue_s: None,
+                    run_id: "",
+                    fairness_group: "",
+                    no_kv_guard: false,
+                    max_tokens: 40_000,
+                }
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            r.grant(
+                "http://e",
+                &GrantReq {
+                    session: "lo",
+                    class: Class::Low,
+                    run_start: true,
+                    warm: false,
+                    uncached_tokens: 100,
+                    max_queue_s: None,
+                    run_id: "",
+                    fairness_group: "",
+                    no_kv_guard: false,
+                    max_tokens: 0,
+                }
+            ),
+            Some(false)
+        );
+        let stalls = r.stalls("http://e");
+        assert!(
+            stalls
+                .iter()
+                .any(|(s, code, _)| s == "lo" && code == "kv_headroom"),
+            "the growth reached the KV rule: {stalls:?}"
+        );
+    }
+
+    #[test]
     fn scheduler_fair_unchanged() {
         // Same backends, `scheduler: fair` config: the registry keeps its
         // hands off — kind_of says Fair, no runtime exists, and grant is a
@@ -1044,7 +1348,7 @@ mod tests {
             SchedulerKind::Fair
         );
         assert!(!r.has("http://fair"));
-        assert_eq!(r.grant("http://fair", &GrantReq { session: "s1", class: Class::Normal, run_start: true, warm: false, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", no_kv_guard: false }), None);
+        assert_eq!(r.grant("http://fair", &GrantReq { session: "s1", class: Class::Normal, run_start: true, warm: false, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", no_kv_guard: false, max_tokens: 0 }), None);
         assert!(r.urls().is_empty());
         // With the registry off entirely (no scheduler settings in the
         // config), even a slot-reporting engine reads Fair.
@@ -1065,21 +1369,21 @@ mod tests {
             SchedulerKind::Lease
         );
         assert!(r.has("http://e"));
-        assert_eq!(r.grant("http://e", &GrantReq { session: "a", class: Class::Normal, run_start: true, warm: false, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", no_kv_guard: false }), Some(true));
+        assert_eq!(r.grant("http://e", &GrantReq { session: "a", class: Class::Normal, run_start: true, warm: false, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", no_kv_guard: false, max_tokens: 0 }), Some(true));
         // a's turn is ACTIVE; b queues with a stall, no slot.
-        assert_eq!(r.grant("http://e", &GrantReq { session: "b", class: Class::Normal, run_start: true, warm: false, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", no_kv_guard: false }), Some(false));
+        assert_eq!(r.grant("http://e", &GrantReq { session: "b", class: Class::Normal, run_start: true, warm: false, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", no_kv_guard: false, max_tokens: 0 }), Some(false));
         let stalls = r.stalls("http://e");
         assert!(stalls.iter().any(|(s, _, _)| s == "b"), "b carries its stall");
         // a finishes its turn with tool calls: the slot HELDS; b still waits
         // (a tool wait keeps the lease), a's follow-up is granted directly.
         r.note_turn_end("http://e", "a", true, 600_000, 30);
-        assert_eq!(r.grant("http://e", &GrantReq { session: "b", class: Class::Normal, run_start: false, warm: false, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", no_kv_guard: false }), Some(false));
-        assert_eq!(r.grant("http://e", &GrantReq { session: "a", class: Class::Normal, run_start: false, warm: true, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", no_kv_guard: false }), Some(true));
+        assert_eq!(r.grant("http://e", &GrantReq { session: "b", class: Class::Normal, run_start: false, warm: false, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", no_kv_guard: false, max_tokens: 0 }), Some(false));
+        assert_eq!(r.grant("http://e", &GrantReq { session: "a", class: Class::Normal, run_start: false, warm: true, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", no_kv_guard: false, max_tokens: 0 }), Some(true));
         // a ends its run clean: the lease parks; the parked holder takes it
         // back within grace, and b waits for the park grace to pass.
         r.note_turn_end("http://e", "a", false, 1200, 600);
-        assert_eq!(r.grant("http://e", &GrantReq { session: "a", class: Class::Normal, run_start: true, warm: true, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", no_kv_guard: false }), Some(true), "parked holder");
-        assert_eq!(r.grant("http://e", &GrantReq { session: "b", class: Class::Normal, run_start: false, warm: false, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", no_kv_guard: false }), Some(false), "park grace");
+        assert_eq!(r.grant("http://e", &GrantReq { session: "a", class: Class::Normal, run_start: true, warm: true, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", no_kv_guard: false, max_tokens: 0 }), Some(true), "parked holder");
+        assert_eq!(r.grant("http://e", &GrantReq { session: "b", class: Class::Normal, run_start: false, warm: false, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", no_kv_guard: false, max_tokens: 0 }), Some(false), "park grace");
         // The timer wake is a real duration, and tick runs every engine.
         let rt = r.get("http://e").unwrap();
         assert!(rt.wake_after() <= Duration::from_secs(5));
@@ -1107,7 +1411,7 @@ mod tests {
             run_id: "",
             fairness_group: "",
             no_kv_guard: false,
-        };
+            max_tokens: 0, };
         assert_eq!(r.grant("http://e", &g), Some(true));
         // The repeat grant (the lease is already ACTIVE for this session)
         // resumes as granted and does not re-queue or take a second slot.
@@ -1150,6 +1454,7 @@ mod tests {
                 run_id: "r1",
                 fairness_group: "team",
                 no_kv_guard: true,
+                max_tokens: 0,
             }
         }
         assert_eq!(r.grant("http://e", &g("a", true, None)), Some(true));
