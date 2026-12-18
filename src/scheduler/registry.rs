@@ -166,6 +166,10 @@ fn admission_view(telemetry: &EngineTelemetry) -> AdmissionView {
         no_kv_guard: false,
         headroom_tight: telemetry.headroom_tight(),
         kv_free_pct: telemetry.kv_free_pct.map(|p| p as f64),
+        kv_headroom_tokens: telemetry
+            .cache
+            .as_ref()
+            .map(|c| c.pool_positions.saturating_sub(c.pool_used)),
         capacity_tokens: telemetry
             .cache
             .as_ref()

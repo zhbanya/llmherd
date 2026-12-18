@@ -3837,11 +3837,11 @@ fn last_message_role(body: &[u8]) -> Option<String> {
 fn message_role(obj: &[u8]) -> Option<String> {
     let pat = b"\"role\"";
     let ws = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
-    let mut p = obj.iter().position(|&b| !ws(b)).unwrap_or(0);
-    if obj.get(p..p + pat.len()) == Some(&pat[..]) {
-        if let Some(r) = role_value(&obj[p + pat.len()..]) {
-            return Some(r);
-        }
+    let p = obj.iter().position(|&b| !ws(b)).unwrap_or(0);
+    if obj.get(p..p + pat.len()) == Some(&pat[..])
+        && let Some(r) = role_value(&obj[p + pat.len()..])
+    {
+        return Some(r);
     }
     obj.windows(pat.len())
         .position(|w| w == pat)

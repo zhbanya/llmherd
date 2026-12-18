@@ -670,9 +670,10 @@ impl Engine {
         self.slots.len()
     }
 
-    /// Admission headroom `H = S - 1` (a one-slot engine has `H = 0`).
+    /// Admission headroom `H = floor(S / 2)` (spec "Low and background
+    /// admission": a one-slot engine has `H = 0`, a 4-slot engine `H = 2`).
     pub fn h(&self) -> usize {
-        self.s().saturating_sub(1)
+        self.s() / 2
     }
 
     /// `B`: busy (`ACTIVE` + `HELD`) leases.
@@ -822,6 +823,18 @@ mod tests {
     }
 
     #[test]
+    fn h_is_half_slots() {
+        // Admission headroom H = floor(S/2) (spec "Low and background
+        // admission"), not S − 1: a 4-slot engine has H = 2, a 1-slot
+        // engine H = 0, a 7-slot engine H = 3.
+        let s = settings();
+        assert_eq!(Engine::new("http://e", 1, &s).h(), 0);
+        assert_eq!(Engine::new("http://e", 2, &s).h(), 1);
+        assert_eq!(Engine::new("http://e", 4, &s).h(), 2);
+        assert_eq!(Engine::new("http://e", 7, &s).h(), 3);
+    }
+
+    #[test]
     fn ewma_tracks_time_weight() {
         let t0 = t0();
         // Idle engine, then ten 5 s runs: the short average rises to ~1 and the
@@ -886,7 +899,7 @@ mod tests {
         assert_eq!(engine.b(), 3, "ACTIVE + HELD, parked excluded");
         assert_eq!(engine.b_act(), 2, "turns in flight");
         assert_eq!(engine.b_hi(), 1, "only the normal ACTIVE counts");
-        assert_eq!(engine.h(), 3);
+        assert_eq!(engine.h(), 2, "H = floor(S/2)");
         // A one-slot engine has H = 0.
         let one = Engine::new("http://e", 1, &s);
         assert_eq!(one.h(), 0);

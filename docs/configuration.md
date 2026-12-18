@@ -207,36 +207,25 @@ settings:
       low: { min: 5, max: 30 }         # (default shown)
       background: { min: 10, max: 60 } # (default shown)
     default_run_s: 300           # assumed run length for an unknown session (default 300)
-    kv_margin_floor: { low: 2048, background: 8192 }   # KV headroom floors, tokens
-    kv_margin_slack: { low: 0.25, background: 0.5 }    # KV headroom slack fractions
+    kv_margin_floor: { low: 2048, background: 8192 }   # KV headroom floors, tokens: the
+                                 # room `/cache` must leave after a reservation (positions − used)
+    kv_margin_slack: { low: 0.25, background: 0.5 }    # … or (1 + slack) × the warm
+                                 # normal-or-higher growth estimate, whichever is larger
     warm_window_s: 1800          # window of the warm estimate's hit ratio (default 1800)
     warm_calib_streak: 20        # correct guesses that grow a shrunk capacity back (default 20)
     telemetry_poll_s: 2          # engine telemetry poll interval (default 2)
     health_round_s: 10           # health round: probes backends, resolves scheduler modes,
                                  # and releases engine pins of offline engines (default 10)
-    stale_run_timeout_s: 600     # an ACTIVE lease that produced nothing for this long is
-                                 # parked (orphan safety net; default 600)
+    stale_run_timeout_s: 600     # an ACTIVE lease whose upstream sent no bytes for this
+                                 # long is parked (orphan safety net; default 600)
     fair_half_life_s: 1800       # lease-seconds fairness half-life (default 1800)
     policy: default              # the priority policy that decides each run (default, and the only one)
     top_run_bound_s: 7200        # how long a top run waits for a slot before its 429 (default 2 h)
     throttle_top_for_ms: 5000    # engine hold for a top request that has no slot yet (default 5000)
-    low_boost_after_s: 14400     # starvation that earns low its boost (default 4 h)
-    boost_after_s: 120           # queue starvation: a yielding run start is treated
-                                 # one level higher for admission and the gate after this (default 120)
+    low_boost_after_s: 14400     # starvation that earns low its boost: clock runs from
+                                 # the session's last run start (default 4 h)
     queue_max: 8                 # yielding run starts that may queue while the engine is overloaded (default 8)
     cold_prefill_fill: 1.0       # fill factor of the cold-prefill cap (default 1.0)
-    kv_free_pct_min: 10          # background KV free-% bound (default 10)
-    kv_margin_pct_low: 20        # low KV free-% bound (default 20)
-    kv_margin_struct_low: 5      # warm-start reserve bound, low, free % (default 5)
-    kv_margin_struct_bg: 10      # … and background (default 10)
-    kv_margin_ctx_low: 10        # cold-start reserve bound, low, free % (default 10)
-    kv_margin_ctx_bg: 20         # … and background (default 20)
-    l_target_low_low: 0.5        # low load target, quiet engine, fraction of slots (default 0.5 = half busy)
-    l_target_low_bg: 0.25        # background load target, quiet engine (default 0.25)
-    l_target_high_low: 0.25      # low load target while normal-or-higher work is on the engine (default 0.25)
-    l_target_high_bg: 0.25       # background load target while non-background work is on it (default 0.25)
-    l_high_limit_low: 1.0        # low hard load cap, fraction of slots (default 1.0)
-    l_high_limit_bg: 0.5         # background hard load cap (default 0.5)
     keepalive_s: 15              # SSE keepalive comments while queued (default 15)
     waste_horizon_s: 1800        # how far re-prefill waste is attributed (default 1800)
     waste_windows: [1, 15, 60]   # waste reporting windows, minutes (default shown)

@@ -101,18 +101,6 @@ pub fn resolve_scheduler(configured: Option<SchedulerMode>, detected_slots: Opti
 ///                                # run started — queue time alone never boosts)
 ///     queue_max: 8               # yielding run starts queued while overloaded
 ///     cold_prefill_fill: 1.0     # cold-prefill cap fill factor
-///     kv_free_pct_min: 10        # background KV free-% bound
-///     kv_margin_pct_low: 20      # low KV free-% bound
-///     kv_margin_struct_low: 5    # warm-start reserve bounds, free %
-///     kv_margin_struct_bg: 10
-///     kv_margin_ctx_low: 10      # cold-start reserve bounds, free %
-///     kv_margin_ctx_bg: 20
-///     l_target_low_low: 0.5      # load targets as fractions of the slot count
-///     l_target_low_bg: 0.25
-///     l_target_high_low: 0.25    # the same targets while real work is on
-///     l_target_high_bg: 0.25     # the engine
-///     l_high_limit_low: 1.0      # hard load caps: above them no rescue
-///     l_high_limit_bg: 0.5
 ///     keepalive_s: 15            # SSE keepalive comments while queued
 ///     waste_horizon_s: 1800      # how far re-prefill waste is attributed
 ///     waste_windows: [1, 15, 60] # minutes
@@ -242,44 +230,6 @@ pub struct SchedulerSettings {
     /// may bring is `prefill_rate × the class stall bound × cold_prefill_fill`.
     #[serde(default = "d_cold_prefill_fill")]
     pub cold_prefill_fill: f64,
-    /// `background` KV bound: the engine free-% it requires (default also
-    /// stands in as the `low` bound when `kv_margin_pct_low` is untouched).
-    #[serde(default = "d_kv_free_pct_min")]
-    pub kv_free_pct_min: f64,
-    /// `low` KV bound: the engine free-% it requires.
-    #[serde(default = "d_kv_margin_pct_low")]
-    pub kv_margin_pct_low: f64,
-    /// Warm-start reserve bound, `low`: free % left after the reservation.
-    #[serde(default = "d_kv_margin_struct_low")]
-    pub kv_margin_struct_low: f64,
-    /// Warm-start reserve bound, `background`.
-    #[serde(default = "d_kv_margin_struct_bg")]
-    pub kv_margin_struct_bg: f64,
-    /// Cold-start reserve bound, `low`: free % left after the reservation.
-    #[serde(default = "d_kv_margin_ctx_low")]
-    pub kv_margin_ctx_low: f64,
-    /// Cold-start reserve bound, `background`.
-    #[serde(default = "d_kv_margin_ctx_bg")]
-    pub kv_margin_ctx_bg: f64,
-    /// `low` load target (fraction of slots) on an engine without
-    /// non-background work.
-    #[serde(default = "d_l_target_low_low")]
-    pub l_target_low_low: f64,
-    /// `background` load target (fraction of slots) on a quiet engine.
-    #[serde(default = "d_l_target_low_bg")]
-    pub l_target_low_bg: f64,
-    /// `low` load target while the engine has non-background work.
-    #[serde(default = "d_l_target_high_low")]
-    pub l_target_high_low: f64,
-    /// `background` load target while the engine has non-background work.
-    #[serde(default = "d_l_target_high_bg")]
-    pub l_target_high_bg: f64,
-    /// `low` hard load cap (fraction of slots): above it no rescue applies.
-    #[serde(default = "d_l_high_limit_low")]
-    pub l_high_limit_low: f64,
-    /// `background` hard load cap (fraction of slots).
-    #[serde(default = "d_l_high_limit_bg")]
-    pub l_high_limit_bg: f64,
     /// Which [`crate::scheduler::policy::PriorityPolicy`] decides run priorities.
     /// `default` is the only policy that ships; any other name fails parsing.
     #[serde(default = "d_policy")]
@@ -397,42 +347,6 @@ fn d_queue_max() -> u32 {
 fn d_cold_prefill_fill() -> f64 {
     1.0
 }
-fn d_kv_free_pct_min() -> f64 {
-    10.0
-}
-fn d_kv_margin_pct_low() -> f64 {
-    20.0
-}
-fn d_kv_margin_struct_low() -> f64 {
-    5.0
-}
-fn d_kv_margin_struct_bg() -> f64 {
-    10.0
-}
-fn d_kv_margin_ctx_low() -> f64 {
-    10.0
-}
-fn d_kv_margin_ctx_bg() -> f64 {
-    20.0
-}
-fn d_l_target_low_low() -> f64 {
-    0.5
-}
-fn d_l_target_low_bg() -> f64 {
-    0.25
-}
-fn d_l_target_high_low() -> f64 {
-    0.25
-}
-fn d_l_target_high_bg() -> f64 {
-    0.25
-}
-fn d_l_high_limit_low() -> f64 {
-    1.0
-}
-fn d_l_high_limit_bg() -> f64 {
-    0.5
-}
 fn d_policy() -> String {
     "default".to_string()
 }
@@ -490,18 +404,6 @@ impl Default for SchedulerSettings {
             low_boost_after_s: d_low_boost_after_s(),
             queue_max: d_queue_max(),
             cold_prefill_fill: d_cold_prefill_fill(),
-            kv_free_pct_min: d_kv_free_pct_min(),
-            kv_margin_pct_low: d_kv_margin_pct_low(),
-            kv_margin_struct_low: d_kv_margin_struct_low(),
-            kv_margin_struct_bg: d_kv_margin_struct_bg(),
-            kv_margin_ctx_low: d_kv_margin_ctx_low(),
-            kv_margin_ctx_bg: d_kv_margin_ctx_bg(),
-            l_target_low_low: d_l_target_low_low(),
-            l_target_low_bg: d_l_target_low_bg(),
-            l_target_high_low: d_l_target_high_low(),
-            l_target_high_bg: d_l_target_high_bg(),
-            l_high_limit_low: d_l_high_limit_low(),
-            l_high_limit_bg: d_l_high_limit_bg(),
             policy: d_policy(),
             top_run_bound_s: d_top_run_bound_s(),
             throttle_top_for_ms: d_throttle_top_for_ms(),
@@ -557,28 +459,6 @@ impl SchedulerSettings {
         positive(self.queue_max as u64, "scheduler.queue_max")?;
         if !(0.1..=2.0).contains(&self.cold_prefill_fill) {
             return Err("scheduler.cold_prefill_fill is between 0.1 and 2".into());
-        }
-        for (what, v) in [
-            ("kv_free_pct_min", self.kv_free_pct_min),
-            ("kv_margin_pct_low", self.kv_margin_pct_low),
-            ("kv_margin_struct_low", self.kv_margin_struct_low),
-            ("kv_margin_struct_bg", self.kv_margin_struct_bg),
-            ("kv_margin_ctx_low", self.kv_margin_ctx_low),
-            ("kv_margin_ctx_bg", self.kv_margin_ctx_bg),
-        ] {
-            if !(0.0..=100.0).contains(&v) {
-                return Err(format!("scheduler.{what} is a percent between 0 and 100"));
-            }
-        }
-        for (what, v) in [
-            ("l_target_low_low", self.l_target_low_low),
-            ("l_target_low_bg", self.l_target_low_bg),
-            ("l_target_high_low", self.l_target_high_low),
-            ("l_target_high_bg", self.l_target_high_bg),
-            ("l_high_limit_low", self.l_high_limit_low),
-            ("l_high_limit_bg", self.l_high_limit_bg),
-        ] {
-            ratio(v, &format!("scheduler.{what}"))?;
         }
         positive(self.top_run_bound_s, "scheduler.top_run_bound_s")?;
         positive(self.throttle_top_for_ms, "scheduler.throttle_top_for_ms")?;
@@ -1118,12 +998,6 @@ backends:
         assert_eq!(s.low_boost_after_s, 14_400);
         assert_eq!(s.queue_max, 8);
         assert_eq!(s.cold_prefill_fill, 1.0);
-        assert_eq!((s.kv_free_pct_min, s.kv_margin_pct_low), (10.0, 20.0));
-        assert_eq!((s.kv_margin_struct_low, s.kv_margin_struct_bg), (5.0, 10.0));
-        assert_eq!((s.kv_margin_ctx_low, s.kv_margin_ctx_bg), (10.0, 20.0));
-        assert_eq!((s.l_target_low_low, s.l_target_low_bg), (0.5, 0.25));
-        assert_eq!((s.l_target_high_low, s.l_target_high_bg), (0.25, 0.25));
-        assert_eq!((s.l_high_limit_low, s.l_high_limit_bg), (1.0, 0.5));
         assert_eq!((s.keepalive_s, s.waste_horizon_s), (15, 1800));
         assert_eq!(s.waste_windows, vec![1u64, 15, 60]);
         assert!(s.harness_profiles.is_empty());
@@ -1159,8 +1033,6 @@ backends:
             "settings:\n  scheduler:\n    kv_margin_slack:\n      low: 2\n",
             "settings:\n  scheduler:\n    telemetry_poll_s: 0\n",
             "settings:\n  scheduler:\n    low_boost_after_s: 0\n",
-            "settings:\n  scheduler:\n    kv_margin_pct_low: 120\n",
-            "settings:\n  scheduler:\n    l_target_low_low: 2\n",
             "settings:\n  scheduler:\n    waste_windows: []\n",
         ] {
             assert!(
