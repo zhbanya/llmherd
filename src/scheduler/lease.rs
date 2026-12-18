@@ -296,19 +296,22 @@ pub enum StealBlock {
 }
 
 /// The steal factor `k` for `requester` taking a hold of `victim`, `None` when
-/// the pair may never steal. k = 0 for a higher class over `low`/`background`,
-/// `k_high` for `high` over `normal`, `k_same` within a class (and any other
-/// permitted edge). `top` takes HELD leases through `top.rs` instead.
+/// the pair may never steal. `k_same` within a class (so a `low` request
+/// stealing a `low` hold pays the same `k_same` as any same-class edge),
+/// `k_high` for `high` over `normal`, and k = 0 only for a strictly higher
+/// class taking a `low`/`background` hold. The same-class arm runs first: k = 0
+/// is the higher-class discount, never a same-class one. `top` takes HELD
+/// leases through `top.rs` instead.
 pub fn steal_k(settings: &SchedulerSettings, requester: Class, victim: Class) -> Option<u64> {
     if requester == Class::Background || victim == Class::Top || victim.level() > requester.level()
     {
         return None;
     }
-    if victim == Class::Low || victim == Class::Background {
-        return Some(0);
-    }
     if requester == victim {
         return Some(settings.k_same as u64);
+    }
+    if victim == Class::Low || victim == Class::Background {
+        return Some(0);
     }
     if requester == Class::High && victim == Class::Normal {
         return Some(settings.k_high as u64);
@@ -1151,15 +1154,17 @@ mod tests {
     }
 
     #[test]
-    fn steal() {
+    fn steal_k_table() {
         let s = SchedulerSettings::default();
-        // k table.
+        // k table: same class pays k_same (low→low included); k = 0 only for a
+        // strictly higher class taking a low/background hold.
         assert_eq!(steal_k(&s, Class::Normal, Class::Low), Some(0));
         assert_eq!(steal_k(&s, Class::Normal, Class::Background), Some(0));
         assert_eq!(steal_k(&s, Class::High, Class::Low), Some(0));
         assert_eq!(steal_k(&s, Class::High, Class::Normal), Some(2));
         assert_eq!(steal_k(&s, Class::Normal, Class::Normal), Some(5));
         assert_eq!(steal_k(&s, Class::High, Class::High), Some(5));
+        assert_eq!(steal_k(&s, Class::Low, Class::Low), Some(5));
         assert_eq!(steal_k(&s, Class::Low, Class::Background), Some(0));
         assert_eq!(steal_k(&s, Class::Low, Class::Normal), None);
         assert_eq!(steal_k(&s, Class::Normal, Class::High), None);
@@ -1167,7 +1172,10 @@ mod tests {
         assert_eq!(steal_k(&s, Class::High, Class::Top), None);
         assert_eq!(steal_k(&s, Class::Top, Class::Top), None);
         assert_eq!(steal_k(&s, Class::Top, Class::Normal), Some(5));
+    }
 
+    #[test]
+    fn steal() {
         let t = t0();
         // The spec scenario: expected back in 60 s, 60k context, same class.
         let mut engine = eng(1);

@@ -3739,14 +3739,138 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// Whether the request's last message answers a tool call (a tool result).
-/// The cross-check for [`is_run_start_with_body`]: the tail of the body
-/// carries the last message's role; a bounded scan, never a full parse.
-fn last_message_is_tool_result(body: &[u8]) -> bool {
-    let tail = &body[body.len().saturating_sub(4096)..];
-    let t = String::from_utf8_lossy(tail);
-    ["tool", "toolResult", "tool_result"]
-        .iter()
-        .any(|r| t.contains(&format!(r#""role":"{r}""#)) || t.contains(&format!(r#""role": "{r}""#)))
+/// The cross-check for [`crate::scheduler::engine::is_run_start_with_body`]:
+/// the role of the LAST `messages` element decides — a scan for any earlier
+/// tool role misclassifies `[.., tool, assistant, user]` bodies, and a tool
+/// result larger than any fixed tail window hides its role key. A byte-level
+/// walker finds the last element of the top-level `messages` array without
+/// materializing the body. `None` (fall back to session state) for bodies
+/// that are not a chat request, carry no `messages` array, or do not parse.
+fn last_message_is_tool_result(body: &[u8]) -> Option<bool> {
+    last_message_role(body)
+        .map(|r| matches!(r.as_str(), "tool" | "toolResult" | "tool_result"))
+}
+
+/// The `role` string of the last element of the body's `messages` array.
+fn last_message_role(body: &[u8]) -> Option<String> {
+    // Forward scan tracking string state and container depth; `arr_depth`
+    // is the depth inside the messages array, `elem` the byte range of the
+    // last direct element object of that array.
+    let n = body.len();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut arr_depth: Option<usize> = None;
+    let mut elem: Option<(usize, usize)> = None;
+    while i < n {
+        let c = body[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'\"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'\"' => {
+                // The `messages` key of the top-level object, when its value
+                // is the array we are looking for.
+                if arr_depth.is_none()
+                    && depth == 1
+                    && body[i..].starts_with(b"\"messages\"")
+                {
+                    let mut j = i + b"\"messages\"".len();
+                    let ws = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+                    while j < n && ws(body[j]) {
+                        j += 1;
+                    }
+                    if body.get(j) == Some(&b':') {
+                        j += 1;
+                        while j < n && ws(body[j]) {
+                            j += 1;
+                        }
+                        if body.get(j) == Some(&b'[') {
+                            arr_depth = Some(depth + 1);
+                        }
+                    }
+                }
+                in_str = true;
+                i += 1;
+            }
+            b'{' | b'[' => {
+                if arr_depth.is_some_and(|d| c == b'{' && depth == d) {
+                    elem = Some((i, n));
+                }
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                if let Some((s, _)) = elem {
+                    if Some(depth) == arr_depth {
+                        if c == b'}' {
+                            elem = Some((s, i + 1));
+                        } else {
+                            break; // the messages array closed
+                        }
+                    }
+                } else if arr_depth.is_some_and(|d| c == b']' && depth < d) {
+                    break;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let (s, e) = elem?;
+    message_role(&body[s..e])
+}
+
+/// The `role` of one message object: `role` is the first key in every
+/// shape the proxy serves (OpenAI, Ollama, Anthropic `toolResult`); fall
+/// back to the first `"role":"…"` in the object when it is not first.
+fn message_role(obj: &[u8]) -> Option<String> {
+    let pat = b"\"role\"";
+    let ws = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+    let mut p = obj.iter().position(|&b| !ws(b)).unwrap_or(0);
+    if obj.get(p..p + pat.len()) == Some(&pat[..]) {
+        if let Some(r) = role_value(&obj[p + pat.len()..]) {
+            return Some(r);
+        }
+    }
+    obj.windows(pat.len())
+        .position(|w| w == pat)
+        .and_then(|k| role_value(&obj[k + pat.len()..]))
+}
+
+/// After a `"role"` key: skip to `:` and read the quoted value.
+fn role_value(rest: &[u8]) -> Option<String> {
+    let ws = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+    let mut i = rest.iter().position(|&b| !ws(b))?;
+    if rest.get(i) != Some(&b':') {
+        return None;
+    }
+    i += 1;
+    while i < rest.len() && ws(rest[i]) {
+        i += 1;
+    }
+    if rest.get(i) != Some(&b'\"') {
+        return None;
+    }
+    i += 1;
+    let start = i;
+    while i < rest.len() && rest[i] != b'\"' {
+        i += 1;
+    }
+    if i >= rest.len() {
+        return None;
+    }
+    String::from_utf8(rest[start..i].to_vec()).ok()
 }
 
 /// The tool names a response's tool_calls carry, read from the tail bytes the
@@ -3755,7 +3879,9 @@ fn last_message_is_tool_result(body: &[u8]) -> bool {
 fn response_tool_names(tail: &[u8]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for line in String::from_utf8_lossy(tail).lines() {
-        let json = line.trim().strip_prefix("data:").unwrap_or("").trim();
+        // SSE `data:` lines or a whole (non-stream) JSON body — same rule
+        // `metrics::parse_finish` applies to the same tail bytes.
+        let json = line.trim().strip_prefix("data:").map(str::trim).unwrap_or(line.trim());
         if json.is_empty() || json == "[DONE]" {
             continue;
         }
@@ -3788,6 +3914,18 @@ fn response_tool_names(tail: &[u8]) -> Vec<String> {
         }
     }
     names
+}
+
+/// Whether a turn ends in a tool wait (design D4, spec "Slot lease state
+/// machine"): a non-empty `tool_calls` list decides; `finish_reason:
+/// "tool_calls"` is the fallback only when no list was read (a readable
+/// empty list with `finish_reason: "stop"` ends the run — and one with
+/// `tool_calls` still holds, the engine announced tools).
+fn turn_had_tool_calls(tail: &[u8]) -> (bool, Vec<String>) {
+    let names = response_tool_names(tail);
+    let had = !names.is_empty()
+        || crate::metrics::parse_finish(tail) == Some(crate::metrics::Finish::ToolCalls);
+    (had, names)
 }
 
 /// What the lease-mode queue hold decided for one request.
@@ -5051,10 +5189,24 @@ pub async fn run_worker(state: Arc<AppState>) {
                             .clone()
                             .unwrap_or_else(|| format!("anon-{rid}"));
                         let prev = state_clone.scheduler.prev_state(&backend_url, &sess);
+                        let body_tool = last_message_is_tool_result(&task.body);
                         let run_start = crate::scheduler::engine::is_run_start_with_body(
                             prev,
-                            last_message_is_tool_result(&task.body),
+                            body_tool,
                         );
+                        // The body is authoritative both ways; when it
+                        // disagrees with the session state, say so.
+                        if body_tool.is_some()
+                            && run_start
+                                != crate::scheduler::engine::is_run_start(prev)
+                        {
+                            debug!(
+                                session = %sess,
+                                ?prev,
+                                ?body_tool,
+                                "run-start cross-check: the last message role overrides the session state"
+                            );
+                        }
                         let run_id = if run_start {
                             use std::hash::{Hash, Hasher};
                             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -5499,8 +5651,11 @@ pub async fn run_worker(state: Arc<AppState>) {
                                         if client_disconnected {
                                             state_clone.scheduler.note_disconnect(&backend_url, sess);
                                         } else {
-                                            let had_tools = crate::metrics::parse_finish(&tail)
-                                                == Some(crate::metrics::Finish::ToolCalls);
+                                            // Design D4: a non-empty tool_calls
+                                            // list decides the tool wait; the
+                                            // finish reason is the fallback.
+                                            let (had_tools, names) =
+                                                turn_had_tool_calls(&tail);
                                             let ctx = usage
                                                 .map(|u| u.prompt + u.completion)
                                                 .unwrap_or(est_prompt_tokens);
@@ -5508,11 +5663,6 @@ pub async fn run_worker(state: Arc<AppState>) {
                                                 .headers
                                                 .get("x-tool-timeout")
                                                 .and_then(|v| v.to_str().ok());
-                                            let names = if had_tools {
-                                                response_tool_names(&tail)
-                                            } else {
-                                                Vec::new()
-                                            };
                                             let refs: Vec<&str> =
                                                 names.iter().map(String::as_str).collect();
                                             state_clone.scheduler.note_turn_end_pred(
@@ -9525,6 +9675,59 @@ mod tests {
             crate::scheduler::engine::Class::Background
         );
         assert_eq!(crate::scheduler::engine::Class::Background.level(), 0);
+    }
+
+    #[test]
+    fn last_message_role_not_earlier_tool() {
+        // A run that already passed its tool call: [..., tool, assistant,
+        // user]. The old tail scan found the earlier tool role and called
+        // this mid-run; the last element's role is what counts.
+        let body = br#"{"model":"m","messages":[
+            {"role":"user","content":"start"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"1"}]},
+            {"role":"tool","tool_call_id":"1","content":"file contents"},
+            {"role":"assistant","content":"done"},
+            {"role":"user","content":"next task"}] }"#;
+        assert_eq!(last_message_is_tool_result(body), Some(false));
+        // The canonical tool-result shape answers the call: mid-run.
+        let answer = br#"{"model":"m","messages":[
+            {"role":"user","content":"start"},
+            {"role":"tool","tool_call_id":"1","content":"ok"}] }"#;
+        assert_eq!(last_message_is_tool_result(answer), Some(true));
+        // A non-chat body says nothing: the caller falls back to state.
+        assert_eq!(last_message_is_tool_result(br#"{"input":"hi"}"#), None);
+        assert_eq!(last_message_is_tool_result(b"not json"), None);
+    }
+
+    #[test]
+    fn oversized_tool_result_detected() {
+        // A 9 KB tool result: its role key sits far outside the old 4 KB
+        // tail window; the walker reads the last element whatever its size.
+        let big = "x".repeat(9000);
+        let body = format!(
+            "{{\"model\":\"m\",\"messages\":[{{\"role\":\"user\",\"content\":\"go\"}},{{\"role\":\"tool\",\"tool_call_id\":\"1\",\"content\":\"{big}\"}}]}}"
+        );
+        assert_eq!(last_message_is_tool_result(body.as_bytes()), Some(true));
+        // Fields after `messages` must not confuse the element walk.
+        let trimmed = &body[..body.rfind("]}").unwrap() + 1];
+        let tail_fields = format!("{},\"stream\":true,\"max_tokens\":512}}", trimmed);
+        assert_eq!(last_message_is_tool_result(tail_fields.as_bytes()), Some(true));
+    }
+
+    #[test]
+    fn tool_calls_list_decides_hold() {
+        // Design D4: a non-empty tool_calls list holds the lease even when
+        // the finish reason says stop; the finish reason only decides when
+        // no list could be read; a plain stop body ends the run.
+        let stop_with_calls = br#"{"choices":[{"finish_reason":"stop","message":{"tool_calls":[{"function":{"name":"grep"}}]}}]}"#;
+        let (had, names) = turn_had_tool_calls(stop_with_calls);
+        assert!(had && names == vec!["grep".to_string()]);
+        let finish_only = br#"{"choices":[{"finish_reason":"tool_calls","message":{"content":"x"}}]}"#;
+        let (had, names) = turn_had_tool_calls(finish_only);
+        assert!(had && names.is_empty(), "the finish reason is the fallback");
+        let plain_stop = br#"{"choices":[{"finish_reason":"stop","message":{"content":"done"}}]}"#;
+        let (had, _) = turn_had_tool_calls(plain_stop);
+        assert!(!had, "run end");
     }
 
     #[test]

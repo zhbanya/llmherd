@@ -622,19 +622,32 @@ enum Grant {
     Stalled,
 }
 
-/// Queue starvation boost (`admit.rs`, slice 6): a `low` run start waiting
-/// longer than `boost_after_s` for a slot is treated one level higher — it
-/// sets [`QueuedRequest::boosted`], which admission reads (class +1 for the
-/// decision only) and the prefill gate reads (no longer "unboosted"). The
-/// session's class, label and steal mask do not change. `background` is never
-/// boosted (spec "Low boost when starved") — it keeps its `X-Max-Queue-Seconds`
-/// give-up instead of waiting forever.
-pub fn apply_starvation_boost(engine: &Engine, req: &mut QueuedRequest, class: Class, now: Instant) {
+/// The `low` starvation boost (`admit.rs`, slice 6): a `low` run start is
+/// treated one level higher when the session's LAST RUN started more than
+/// `low_boost_after_s` ago and a run start is queued — time spent in the
+/// queue never boosts. It sets [`QueuedRequest::boosted`] (which admission
+/// reads — class +1 for the decision only — and the prefill gate reads, no
+/// longer "unboosted") and stores the boost on the run, so the run's later
+/// turns inherit it. The clock resets when the boosted run ends
+/// (`Session::last_run_start`). The session's class, label and steal mask do
+/// not change. `background` is never boosted (spec "Low boost when starved")
+/// — it keeps its `X-Max-Queue-Seconds` give-up instead of waiting forever.
+pub fn apply_starvation_boost(engine: &mut Engine, req: &mut QueuedRequest, class: Class, now: Instant) {
     if req.boosted || !req.run_start || class != Class::Low {
         return;
     }
-    if now.saturating_duration_since(req.arrived_at) >= Duration::from_secs(engine.settings.boost_after_s) {
+    let starved = engine
+        .sessions
+        .get(&req.session)
+        .and_then(|s| s.last_run_start)
+        .is_some_and(|t| {
+            now.saturating_duration_since(t) >= Duration::from_secs(engine.settings.low_boost_after_s)
+        });
+    if starved {
         req.boosted = true;
+        if let Some(run) = engine.sessions.get_mut(&req.session).and_then(|s| s.run.as_mut()) {
+            run.boosted = true;
+        }
     }
 }
 
@@ -1189,5 +1202,48 @@ mod tests {
         let codes: Vec<&str> = have.iter().map(|r| r.code()).collect();
         assert_eq!(codes, want);
         assert!(have.iter().all(|r| !r.label().is_empty()));
+    }
+
+    #[test]
+    fn boost_after_four_hours_since_run() {
+        let t = t0();
+        // The boost clock runs since the session's LAST RUN started: a low
+        // session whose last run began 5 h ago earns its one normal run when
+        // a run start queues, and the run carries the boost.
+        let mut engine = eng(2);
+        add(&mut engine, "lo", Class::Low);
+        // The session's first request starts this (the boostable) run; the
+        // clock below stands for the PREVIOUS run's start.
+        engine.sessions.get_mut("lo").unwrap().note_request(t, 0.0, false);
+        engine.sessions.get_mut("lo").unwrap().last_run_start =
+            Some(at(t, 0) - Duration::from_secs(5 * 3600));
+        let mut q = run_start(req("lo", t));
+        apply_starvation_boost(&mut engine, &mut q, Class::Low, t);
+        assert!(q.boosted, "starved by the run clock");
+        assert!(
+            engine.sessions["lo"].run.as_ref().is_some_and(|r| r.boosted),
+            "the boost is stored on the run"
+        );
+        assert_eq!(engine.sessions["lo"].class, Class::Low, "the label stays low");
+    }
+
+    #[test]
+    fn queue_time_alone_never_boosts() {
+        let t = t0();
+        // Two hours waiting in the queue is not starvation: the session ran
+        // an hour ago, so the run stays low and keeps its give-up behavior.
+        // A session with no finished run has no clock and is never boosted.
+        let mut engine = eng(2);
+        add(&mut engine, "lo", Class::Low);
+        engine.sessions.get_mut("lo").unwrap().note_request(t, 0.0, false);
+        engine.sessions.get_mut("lo").unwrap().last_run_start =
+            Some(t - Duration::from_secs(3600));
+        let mut q = run_start(req("lo", t - Duration::from_secs(7200)));
+        apply_starvation_boost(&mut engine, &mut q, Class::Low, t);
+        assert!(!q.boosted, "queue age does not boost");
+        let mut fresh = run_start(req("lo", t));
+        engine.sessions.get_mut("lo").unwrap().last_run_start = None;
+        apply_starvation_boost(&mut engine, &mut fresh, Class::Low, t);
+        assert!(!fresh.boosted, "a first run is not boosted");
     }
 }

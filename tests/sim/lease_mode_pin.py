@@ -41,7 +41,6 @@ SCHED = {
     "max_evictions_per_10min": 3,
     "default_short_s": 1,
     "prefill_small_tokens": 2000,
-    "boost_after_s": 2,
     "keepalive_s": 2,
     "warm_window_s": 300,
 }
@@ -78,10 +77,12 @@ def tool_turn(proxy, session, **kw):
 
 
 def result_turn(proxy, session, tok=1400):
-    """The follow-up that answers the tool call (a tool-result message)."""
+    """The follow-up that answers the tool call: the tool-result message is
+    the LAST message, the shape real harnesses send and the proxy's
+    run-start cross-check reads."""
     return proxy.chat(session, "halogen-mock", key=KEY, timeout=45,
-                      extra=[{"role": "tool", "tool_call_id": "call_prev", "content": "ok"}],
                       prompt="tool result",
+                      tail=[{"role": "tool", "tool_call_id": "call_prev", "content": "ok"}],
                       mock={"Prefill-Tok": tok, "Cached-Tok": tok - 200, "Decode-Tok": 8})
 
 

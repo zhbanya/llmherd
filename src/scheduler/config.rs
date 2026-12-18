@@ -97,9 +97,8 @@ pub fn resolve_scheduler(configured: Option<SchedulerMode>, detected_slots: Opti
 ///     policy: default            # the priority policy (the only one: default)
 ///     top_run_bound_s: 7200      # how long a top run may wait before a 429
 ///     throttle_top_for_ms: 5000  # engine hold for a top request without a slot
-///     low_boost_after_s: 14400   # the 4 h starvation boost
-///     boost_after_s: 120         # queue starvation: yielding run starts are
-///                                # treated one level higher after this wait
+///     low_boost_after_s: 14400   # the 4 h starvation boost (since the last
+///                                # run started — queue time alone never boosts)
 ///     queue_max: 8               # yielding run starts queued while overloaded
 ///     cold_prefill_fill: 1.0     # cold-prefill cap fill factor
 ///     kv_free_pct_min: 10        # background KV free-% bound
@@ -231,13 +230,10 @@ pub struct SchedulerSettings {
     /// Half-life of the lease-seconds fairness decay, seconds.
     #[serde(default = "d_fair_half_life_s")]
     pub fair_half_life_s: u64,
-    /// Starvation that earns `low` its one-run boost, seconds.
+    /// Starvation that earns `low` its one-run boost, seconds, measured since
+    /// the session's last run started (never since the request queued).
     #[serde(default = "d_low_boost_after_s")]
     pub low_boost_after_s: u64,
-    /// Queue starvation that treats a yielding run start one level higher
-    /// for admission and the prefill gate, seconds.
-    #[serde(default = "d_boost_after_s")]
-    pub boost_after_s: u64,
     /// How many yielding run starts may sit queued while the engine is
     /// overloaded before the admission rescue closes.
     #[serde(default = "d_queue_max")]
@@ -395,9 +391,6 @@ fn d_fair_half_life_s() -> u64 {
 fn d_low_boost_after_s() -> u64 {
     14_400
 }
-fn d_boost_after_s() -> u64 {
-    120
-}
 fn d_queue_max() -> u32 {
     8
 }
@@ -495,7 +488,6 @@ impl Default for SchedulerSettings {
             stale_run_timeout_s: d_stale_run_timeout_s(),
             fair_half_life_s: d_fair_half_life_s(),
             low_boost_after_s: d_low_boost_after_s(),
-            boost_after_s: d_boost_after_s(),
             queue_max: d_queue_max(),
             cold_prefill_fill: d_cold_prefill_fill(),
             kv_free_pct_min: d_kv_free_pct_min(),
@@ -562,7 +554,6 @@ impl SchedulerSettings {
         positive(self.telemetry_poll_s, "scheduler.telemetry_poll_s")?;
         positive(self.fair_half_life_s, "scheduler.fair_half_life_s")?;
         positive(self.low_boost_after_s, "scheduler.low_boost_after_s")?;
-        positive(self.boost_after_s, "scheduler.boost_after_s")?;
         positive(self.queue_max as u64, "scheduler.queue_max")?;
         if !(0.1..=2.0).contains(&self.cold_prefill_fill) {
             return Err("scheduler.cold_prefill_fill is between 0.1 and 2".into());
@@ -1125,7 +1116,7 @@ backends:
         assert_eq!((s.warm_window_s, s.warm_calib_streak), (1800, 20));
         assert_eq!((s.telemetry_poll_s, s.fair_half_life_s), (2, 1800));
         assert_eq!(s.low_boost_after_s, 14_400);
-        assert_eq!((s.boost_after_s, s.queue_max), (120, 8));
+        assert_eq!(s.queue_max, 8);
         assert_eq!(s.cold_prefill_fill, 1.0);
         assert_eq!((s.kv_free_pct_min, s.kv_margin_pct_low), (10.0, 20.0));
         assert_eq!((s.kv_margin_struct_low, s.kv_margin_struct_bg), (5.0, 10.0));
@@ -1167,7 +1158,7 @@ backends:
             "settings:\n  scheduler:\n    lindy_factor: -1\n",
             "settings:\n  scheduler:\n    kv_margin_slack:\n      low: 2\n",
             "settings:\n  scheduler:\n    telemetry_poll_s: 0\n",
-            "settings:\n  scheduler:\n    boost_after_s: 0\n",
+            "settings:\n  scheduler:\n    low_boost_after_s: 0\n",
             "settings:\n  scheduler:\n    kv_margin_pct_low: 120\n",
             "settings:\n  scheduler:\n    l_target_low_low: 2\n",
             "settings:\n  scheduler:\n    waste_windows: []\n",

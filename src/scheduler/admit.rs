@@ -39,10 +39,11 @@
 //!    `low` uses `low_prefill_max_stall_s` and only while normal-or-higher work
 //!    is ACTIVE (the spec's waived-cold condition).
 //!
-//! **Starvation boost**: a yielding run start queued longer than
-//! `boost_after_s` is treated one level higher for admission (and no longer
-//! "unboosted" for the prefill gate) — see [`pass::apply_starvation_boost`].
-//! The session keeps its class label everywhere else.
+//! **Starvation boost**: a `low` run start is treated one level higher when
+//! the session's last run started more than `low_boost_after_s` ago (and no
+//! longer "unboosted" for the prefill gate) — see
+//! [`pass::apply_starvation_boost`]. The session keeps its class label
+//! everywhere else.
 //!
 //! **Eviction marking** ([`mark_evictions`]): when queued contenders need slots
 //! the engine cannot give, the pass marks evictions before dispatch. A
@@ -1018,12 +1019,15 @@ mod tests {
         assert_eq!(run_start_admission(&e, &view(), &r), Admit::Allow);
         assert_eq!(e.sessions["bg"].class, Class::Background, "the label stays background");
 
-        // The pass wires it: a low run start starved past boost_after_s
-        // (120 s) is admitted as normal and the gate stops calling it
-        // "unboosted"; before that it waits with its own reason.
+        // The pass wires it: a low run start whose last run started past
+        // low_boost_after_s is admitted as normal and the gate stops calling
+        // it "unboosted"; before that it waits with its own reason.
         let mut engine = eng(8);
         busy(&mut engine, 1, Class::Normal, t);
         add(&mut engine, "lo", Class::Low);
+        // The clock sits 30 s short of the 4 h threshold at t + 60.
+        engine.sessions.get_mut("lo").unwrap().last_run_start =
+            Some(at(t, 60) - Duration::from_secs(14_400 - 30));
         let mut q = qreq("lo", t);
         q.uncached_tokens = 50_000;
         engine.queue.push_back(q);
@@ -1062,12 +1066,13 @@ mod tests {
         };
         let mut ledger = FairnessLedger::new();
         let mut sink = Sink::default();
-        // 60 s of queueing: not yet starved — the low cold-prefill bound
-        // (5 s × 1000 tok/s) denies the 50k prompt.
+        // 60 s of queueing: the last run is not yet 4 h old — the low
+        // cold-prefill bound (5 s × 1000 tok/s) denies the 50k prompt.
         let out = schedule(&mut engine, &mut ledger, &mut hooks, at(t, 60), &mut sink);
         assert_eq!(out.stalls[0].1.reason, StallReason::ColdPrefillTooLong);
         assert_eq!(engine.queue.len(), 1, "waits at its throttle boundary");
-        // 121 s: starved → treated one level higher → admission passes and
+        // t + 121: the last run passed the 4 h mark → treated one level
+        // higher → admission passes and
         // the gate no longer applies the unboosted bound; the run dispatches
         // while the session stays labelled low.
         let out = schedule(&mut engine, &mut ledger, &mut hooks, at(t, 121), &mut sink);
@@ -1131,6 +1136,10 @@ mod tests {
             let mut e = eng(1);
             busy(&mut e, 1, Class::Normal, t);
             add(&mut e, "lo", Class::Low);
+            // The run clock passes the 4 h mark at t + 120 — before that the
+            // give-up rule owns the request, after it the boost does.
+            e.sessions.get_mut("lo").unwrap().last_run_start =
+                Some(at(t, 120) - Duration::from_secs(14_400));
             let mut q = qreq("lo", at(t, arrived_offset));
             q.max_queue_s = Some(Duration::from_secs(100));
             e.queue.push_back(q);
@@ -1148,7 +1157,7 @@ mod tests {
             }
         }
         // Not boosted: the pass at +110 has the 100 s max_queue_s elapsed
-        // but the 120 s boost has not fired.
+        // but the last run is not yet 4 h old.
         let mut e = mk(0);
         let mut sink = Sink::default();
         let mut ledger = FairnessLedger::new();
@@ -1176,6 +1185,7 @@ mod tests {
         busy(&mut e, 1, Class::Normal, t);
         add(&mut e, "lo", Class::Low);
         add(&mut e, "nn", Class::Normal);
+        e.sessions.get_mut("lo").unwrap().last_run_start = Some(t - Duration::from_secs(14_400));
         let lo = qreq("lo", t);
         let nn = qreq("nn", at(t, 5));
         e.queue.push_back(nn);
@@ -1193,12 +1203,13 @@ mod tests {
     #[test]
     fn background_never_boosted() {
         let t = t0();
-        // "`background` is never boosted": a background run start starved
-        // past `boost_after_s` still honours its `X-Max-Queue-Seconds` — it
+        // "`background` is never boosted": a background run start starved by
+        // the same clock still honours its `X-Max-Queue-Seconds` — it
         // gives up with a 429 instead of riding a boost forever.
         let mut e = eng(1);
         busy(&mut e, 1, Class::Normal, t);
         add(&mut e, "bg", Class::Background);
+        e.sessions.get_mut("bg").unwrap().last_run_start = Some(t - Duration::from_secs(20_000));
         let mut q = qreq("bg", t);
         q.max_queue_s = Some(Duration::from_secs(100));
         e.queue.push_back(q);
@@ -1213,7 +1224,7 @@ mod tests {
                 self.giveups.push((session.to_string(), status));
             }
         }
-        // Past both the 100 s bound and the 120 s boost threshold: the
+        // Past the 100 s bound, and the last run is past the 4 h clock: the
         // boost never fires for background, so the give-up answer does.
         let mut sink = Sink::default();
         let mut ledger = FairnessLedger::new();

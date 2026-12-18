@@ -230,14 +230,17 @@ pub fn is_run_start(prev: Option<SessionState>) -> bool {
     prev.is_none_or(|s| s == SessionState::Idle)
 }
 
-/// [`is_run_start`] with the body cross-check: a request whose last message is
-/// a tool result answers a tool call, so it is mid-run even when the session
-/// looks `IDLE`.
-pub fn is_run_start_with_body(prev: Option<SessionState>, last_message_is_tool_result: bool) -> bool {
-    if last_message_is_tool_result {
-        return false;
+/// [`is_run_start`] with the body cross-check: the role of the last `messages`
+/// element is authoritative both ways — a tool result answers a tool call
+/// (mid-run) whatever the session state says, and any other role starts a new
+/// run even when the session looks mid-run. `None` (the body does not say)
+/// falls back to the session state.
+pub fn is_run_start_with_body(prev: Option<SessionState>, body_tool: Option<bool>) -> bool {
+    match body_tool {
+        Some(true) => false,
+        Some(false) => true,
+        None => is_run_start(prev),
     }
-    is_run_start(prev)
 }
 
 /// EWMA of a session's past run durations, `default_run_s` until the first run
@@ -288,6 +291,10 @@ pub struct Run {
     pub started_warm: bool,
     /// Turns taken so far.
     pub turns: u32,
+    /// The `low` starvation boost (`pass::apply_starvation_boost`): decided at
+    /// run start from the session's last-run-start clock, held until the run
+    /// ends. A boosted run ranks and is admitted as `normal`.
+    pub boosted: bool,
     /// The priority decision stored at the run start, fixed until run end
     /// (`policy.rs`). `None` until the policy has decided this run.
     pub decision: Option<RunDecision>,
@@ -301,6 +308,7 @@ impl Run {
             tau_s,
             started_warm,
             turns: 0,
+            boosted: false,
             decision: None,
         }
     }
@@ -325,6 +333,10 @@ pub struct Session {
     typical: TypicalRun,
     /// When the last response completed.
     pub last_turn_end: Option<Instant>,
+    /// When the last completed run started (`Run::started` of the run that
+    /// last ended) — the `low` starvation-boost clock. Updated as a run ends,
+    /// so a boosted run resets the clock for the next period.
+    pub last_run_start: Option<Instant>,
     /// Steal immunity until this instant, set on re-admission after an
     /// eviction (`evict_immunity_s`). Guards steal only, never eviction.
     pub immune_until: Option<Instant>,
@@ -351,6 +363,7 @@ impl Session {
             run: None,
             typical: TypicalRun::unknown(default_run_s),
             last_turn_end: None,
+            last_run_start: None,
             immune_until: None,
             evicted_at: None,
             tenant: String::new(),
@@ -394,6 +407,7 @@ impl Session {
         }
         self.state = SessionState::Idle;
         if let Some(run) = self.run.take() {
+            self.last_run_start = Some(run.started);
             self.typical.note_run(now.saturating_duration_since(run.started).as_secs_f64());
         }
     }
@@ -402,7 +416,9 @@ impl Session {
     pub fn note_disconnect(&mut self, now: Instant) {
         self.state = SessionState::Idle;
         self.last_turn_end = Some(now);
-        self.run = None;
+        if let Some(run) = self.run.take() {
+            self.last_run_start = Some(run.started);
+        }
         self.slot = None;
     }
 }
@@ -786,9 +802,14 @@ mod tests {
         assert!(sess.note_request(now + Duration::from_secs(50), 0.0, false));
         assert_eq!(sess.run.as_ref().map(|r| r.turns), Some(1));
 
-        // Body cross-check: a tool-result body answers a tool call.
-        assert!(!is_run_start_with_body(Some(SessionState::Idle), true));
-        assert!(is_run_start_with_body(Some(SessionState::Idle), false));
+        // Body cross-check: the last message role is authoritative both
+        // ways; an unreadable body falls back to the session state.
+        assert!(!is_run_start_with_body(Some(SessionState::Idle), Some(true)));
+        assert!(is_run_start_with_body(Some(SessionState::Idle), Some(false)));
+        assert!(is_run_start_with_body(Some(SessionState::ToolWait), Some(false)), "body wins");
+        assert!(!is_run_start_with_body(Some(SessionState::ToolWait), None));
+        assert!(!is_run_start(Some(SessionState::ToolWait)));
+        assert!(is_run_start_with_body(None, None));
         // Typical run: unknown until a run ends, then history drives it.
         let mut sess = Session::new("s2".to_string(), Class::Low, 300.0);
         assert!(!sess.typical_known());
