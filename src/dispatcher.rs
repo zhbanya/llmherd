@@ -3985,6 +3985,7 @@ enum LeaseHold {
 /// `X-Max-Queue-Seconds` the registry reports, the late hold ending, the
 /// engine leaving lease mode) answer through [`crate::scheduler::harness`]
 /// and mark the queue place for a retry inside `Retry-After` + grace.
+#[allow(clippy::too_many_arguments)] // one queued lease request's fact sheet
 async fn lease_queue_hold(
     state: &Arc<AppState>,
     rt: &Arc<crate::scheduler::registry::EngineRuntime>,
@@ -3993,6 +3994,7 @@ async fn lease_queue_hold(
     session: &str,
     run_id: &str,
     run_start: bool,
+    tenant: &str,
 ) -> LeaseHold {
     use crate::scheduler::harness::{
         self, Hold, HoldStep, KEEPALIVE_FRAME,
@@ -4028,6 +4030,7 @@ async fn lease_queue_hold(
         }
         let grant = state.scheduler.grant(url, &crate::scheduler::registry::GrantReq {
             session,
+            tenant,
             class,
             run_start,
             warm: state.scheduler.is_warm(url, session),
@@ -5288,7 +5291,10 @@ pub async fn run_worker(state: Arc<AppState>) {
                         } else {
                             String::new()
                         };
-                        match lease_queue_hold(&state_clone, rt, &backend_url, &task, &sess, &run_id, run_start)
+                        match lease_queue_hold(
+                            &state_clone, rt, &backend_url, &task, &sess, &run_id, run_start,
+                            user_id.as_str(),
+                        )
                             .await
                         {
                             LeaseHold::Granted { early } => {
@@ -9864,6 +9870,7 @@ mod tests {
             run_id: "",
             fairness_group: "",
             no_kv_guard: false,
+            tenant: "",
             max_tokens: 0, };
         assert_eq!(state.scheduler.grant("http://sched-e:8080", &g), Some(true));
         // Two measured turns: the second re-reads half of the seen prefix.
@@ -9970,6 +9977,7 @@ mod tests {
             run_id: "",
             fairness_group: "",
             no_kv_guard: false,
+            tenant: "",
             max_tokens: 0, };
         assert_eq!(state.scheduler.grant(&url, &s0), Some(true));
         let _rx = enqueue_qwen_request(&state);

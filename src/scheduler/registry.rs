@@ -44,8 +44,11 @@ pub type StallRow = (String, String, Vec<(&'static str, String)>);
 pub struct SchedulerState {
     /// The engine's lease state (slots, sessions, queue).
     pub engine: Engine,
-    /// Lease-seconds fairness ledger (per engine pool).
-    pub ledger: FairnessLedger,
+    /// Lease-seconds fairness ledger shared by every engine of the
+    /// registry's one default pool (design D3): lease seconds spend against
+    /// a tenant's whole pool, not one engine. Lock order: engine first,
+    /// then the pool.
+    pub pool: Arc<Mutex<FairnessLedger>>,
     /// The prefill gate for this engine.
     pub gate: PrefillGate,
     /// Top handling state.
@@ -75,10 +78,15 @@ pub struct SchedulerState {
 }
 
 impl SchedulerState {
-    fn new(url: &str, slots: usize, settings: &SchedulerSettings) -> Self {
+    fn new(
+        url: &str,
+        slots: usize,
+        settings: &SchedulerSettings,
+        pool: Arc<Mutex<FairnessLedger>>,
+    ) -> Self {
         SchedulerState {
             engine: Engine::new(url, slots, settings),
-            ledger: FairnessLedger::new(),
+            pool,
             gate: PrefillGate::new(),
             top: TopControl::new(),
             places: PlaceBook::new(Duration::from_secs(settings.retry_place_grace_s)),
@@ -306,7 +314,11 @@ fn run_pass_state(
             view.prefill_tok_s
         },
     };
-    let out = schedule(&mut st.engine, &mut st.ledger, &mut hooks, now, sink);
+    // The pool ledger locks after the engine (design D3's lock order).
+    let pool = Arc::clone(&st.pool);
+    let mut ledger = pool.lock_or_recover();
+    let out = schedule(&mut st.engine, &mut ledger, &mut hooks, now, sink);
+    drop(ledger);
     st.stalls = out
         .stalls
         .iter()
@@ -359,10 +371,15 @@ pub struct EngineRuntime {
 }
 
 impl EngineRuntime {
-    fn new(url: &str, slots: usize, settings: &SchedulerSettings) -> Self {
+    fn new(
+        url: &str,
+        slots: usize,
+        settings: &SchedulerSettings,
+        pool: Arc<Mutex<FairnessLedger>>,
+    ) -> Self {
         EngineRuntime {
             url: url.to_string(),
-            state: Mutex::new(SchedulerState::new(url, slots, settings)),
+            state: Mutex::new(SchedulerState::new(url, slots, settings, pool)),
             view: Mutex::new(AdmissionView::fallback(SEED_PREFILL_TOK_S)),
             telemetry: tokio::sync::Mutex::new(EngineTelemetry::new(settings)),
             timer_running: AtomicBool::new(false),
@@ -481,6 +498,11 @@ impl EngineRuntime {
 pub struct GrantReq<'a> {
     /// Scheduler session identity (the proxy's session tag).
     pub session: &'a str,
+    /// The authenticated tenant identity (the queue's user key; the `ip-`
+    /// address fallback when no key). Fairness and the pool ledger charge
+    /// this, never the session tag (design D3). Empty falls back to the
+    /// session id (tests and custom callers).
+    pub tenant: &'a str,
     /// The priority class decided for this run.
     pub class: crate::scheduler::engine::Class,
     /// Whether this request starts a run (else it continues one).
@@ -518,6 +540,9 @@ pub struct SchedulerRegistry {
     /// backend resolves `Fair` and dispatch schedules exactly as before the
     /// scheduler existed.
     enabled: AtomicBool,
+    /// The one default pool's fairness ledger (D3): every engine of this
+    /// registry shares it; a second pool would carry its own.
+    pool: Arc<Mutex<FairnessLedger>>,
 }
 
 impl SchedulerRegistry {
@@ -592,7 +617,7 @@ impl SchedulerRegistry {
                 } else {
                     map.insert(
                         url.to_string(),
-                        Arc::new(EngineRuntime::new(url, n, &settings)),
+                        Arc::new(EngineRuntime::new(url, n, &settings, self.pool.clone())),
                     );
                 }
             }
@@ -699,7 +724,11 @@ impl SchedulerRegistry {
             let sid = session.to_string();
             {
                 let sess = st.engine.sessions.get_mut(&sid).expect("session exists");
-                sess.tenant = sid.clone();
+                sess.tenant = if req.tenant.is_empty() {
+                    sid.clone()
+                } else {
+                    req.tenant.to_string()
+                };
                 if !req.fairness_group.is_empty() {
                     sess.fairness_group = req.fairness_group.to_string();
                 }
@@ -744,7 +773,11 @@ impl SchedulerRegistry {
             if !st.engine.queue.iter().any(|q| q.session == sid) {
                 st.engine.queue.push_back(QueuedRequest {
                     session: sid.clone(),
-                    tenant: sid.clone(),
+                    tenant: if req.tenant.is_empty() {
+                        sid.clone()
+                    } else {
+                        req.tenant.to_string()
+                    },
                     fairness_group: if req.fairness_group.is_empty() {
                         "default".to_string()
                     } else {
@@ -1304,6 +1337,8 @@ mod tests {
                     max_queue_s: None,
                     run_id: "",
                     fairness_group: "",
+                    tenant: "",
+
                     no_kv_guard: false,
                     max_tokens: 40_000,
                 }
@@ -1322,6 +1357,8 @@ mod tests {
                     max_queue_s: None,
                     run_id: "",
                     fairness_group: "",
+                    tenant: "",
+
                     no_kv_guard: false,
                     max_tokens: 0,
                 }
@@ -1338,6 +1375,105 @@ mod tests {
     }
 
     #[test]
+    fn grant_charges_the_real_tenant() {
+        // Task 3.1: fairness charges the authenticated tenant, not the
+        // session tag copied onto itself. Two sessions of one tenant share
+        // the tenant's ledger row; the session id only answers when the
+        // caller has no tenant to name.
+        let r = reg();
+        assert_eq!(
+            r.sync_backend("http://e", Some(SchedulerMode::Lease), Some(2)),
+            SchedulerKind::Lease
+        );
+        fn greq<'a>(session: &'a str, tenant: &'a str) -> GrantReq<'a> {
+            GrantReq {
+                session,
+                tenant,
+                class: Class::Normal,
+                run_start: true,
+                warm: false,
+                uncached_tokens: 0,
+                max_queue_s: None,
+                run_id: "",
+                fairness_group: "",
+                no_kv_guard: false,
+                max_tokens: 0,
+            }
+        }
+        assert_eq!(r.grant("http://e", &greq("s1", "alice")), Some(true));
+        assert_eq!(r.grant("http://e", &greq("s2", "alice")), Some(true));
+        // The engine has two slots: `s3` queues, and its queued row still
+        // carries its tenant for ranking and charge.
+        assert_eq!(r.grant("http://e", &greq("s3", "")), Some(false));
+        let rt = r.get("http://e").unwrap();
+        let st = rt.state.lock_or_recover();
+        assert_eq!(st.engine.sessions["s1"].tenant, "alice");
+        assert_eq!(st.engine.sessions["s2"].tenant, "alice");
+        assert_eq!(st.engine.sessions["s3"].tenant, "s3", "the session fallback");
+        // The queued rows carry the tenant too — ranking and charge read them.
+        for q in st.engine.queue.iter() {
+            match q.session.as_str() {
+                "s1" | "s2" => assert_eq!(q.tenant, "alice"),
+                "s3" => assert_eq!(q.tenant, "s3"),
+                other => panic!("{other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn ledger_shared_across_pool_engines() {
+        // Task 3.2: one default pool, one ledger (design D3): a tenant's
+        // lease seconds on one engine show in the pool the next engine
+        // charges against.
+        let r = reg();
+        for url in ["http://e1", "http://e2"] {
+            assert_eq!(
+                r.sync_backend(url, Some(SchedulerMode::Lease), Some(1)),
+                SchedulerKind::Lease
+            );
+        }
+        let rt1 = r.get("http://e1").unwrap();
+        let rt2 = r.get("http://e2").unwrap();
+        assert!(
+            Arc::ptr_eq(&rt1.state.lock_or_recover().pool, &rt2.state.lock_or_recover().pool),
+            "both engines hold the one pool ledger"
+        );
+        // A turn on e1 charges the ledger through the pass; e2's ledger view
+        // is the same row: read usage from either side and it agrees.
+        let g = GrantReq {
+            session: "s",
+            tenant: "alice",
+            class: Class::Normal,
+            run_start: true,
+            warm: false,
+            uncached_tokens: 0,
+            max_queue_s: None,
+            run_id: "",
+            fairness_group: "",
+            no_kv_guard: false,
+            max_tokens: 0,
+        };
+        assert_eq!(r.grant("http://e1", &g), Some(true));
+        // The pass charges lease seconds for the busy span it sees; a pass
+        // two seconds later writes the first row for `alice`.
+        rt1.run_pass(Instant::now() + std::time::Duration::from_secs(2));
+        let u1 = rt1.state.lock_or_recover().pool.lock_or_recover().usage(
+            "alice",
+            "default",
+            Instant::now(),
+            3600.0,
+        );
+        let u2 = rt2.state.lock_or_recover().pool.lock_or_recover().usage(
+            "alice",
+            "default",
+            Instant::now(),
+            3600.0,
+        );
+        assert!(u1 > 0.0, "the active lease charged the pool");
+        assert_eq!(u1, u2, "both engines read the one row");
+    }
+
+    #[test]
     fn scheduler_fair_unchanged() {
         // Same backends, `scheduler: fair` config: the registry keeps its
         // hands off — kind_of says Fair, no runtime exists, and grant is a
@@ -1348,7 +1484,8 @@ mod tests {
             SchedulerKind::Fair
         );
         assert!(!r.has("http://fair"));
-        assert_eq!(r.grant("http://fair", &GrantReq { session: "s1", class: Class::Normal, run_start: true, warm: false, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", no_kv_guard: false, max_tokens: 0 }), None);
+        assert_eq!(r.grant("http://fair", &GrantReq { session: "s1", class: Class::Normal, run_start: true, warm: false, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", tenant: "",
+ no_kv_guard: false, max_tokens: 0 }), None);
         assert!(r.urls().is_empty());
         // With the registry off entirely (no scheduler settings in the
         // config), even a slot-reporting engine reads Fair.
@@ -1369,21 +1506,27 @@ mod tests {
             SchedulerKind::Lease
         );
         assert!(r.has("http://e"));
-        assert_eq!(r.grant("http://e", &GrantReq { session: "a", class: Class::Normal, run_start: true, warm: false, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", no_kv_guard: false, max_tokens: 0 }), Some(true));
+        assert_eq!(r.grant("http://e", &GrantReq { session: "a", class: Class::Normal, run_start: true, warm: false, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", tenant: "",
+ no_kv_guard: false, max_tokens: 0 }), Some(true));
         // a's turn is ACTIVE; b queues with a stall, no slot.
-        assert_eq!(r.grant("http://e", &GrantReq { session: "b", class: Class::Normal, run_start: true, warm: false, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", no_kv_guard: false, max_tokens: 0 }), Some(false));
+        assert_eq!(r.grant("http://e", &GrantReq { session: "b", class: Class::Normal, run_start: true, warm: false, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", tenant: "",
+ no_kv_guard: false, max_tokens: 0 }), Some(false));
         let stalls = r.stalls("http://e");
         assert!(stalls.iter().any(|(s, _, _)| s == "b"), "b carries its stall");
         // a finishes its turn with tool calls: the slot HELDS; b still waits
         // (a tool wait keeps the lease), a's follow-up is granted directly.
         r.note_turn_end("http://e", "a", true, 600_000, 30);
-        assert_eq!(r.grant("http://e", &GrantReq { session: "b", class: Class::Normal, run_start: false, warm: false, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", no_kv_guard: false, max_tokens: 0 }), Some(false));
-        assert_eq!(r.grant("http://e", &GrantReq { session: "a", class: Class::Normal, run_start: false, warm: true, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", no_kv_guard: false, max_tokens: 0 }), Some(true));
+        assert_eq!(r.grant("http://e", &GrantReq { session: "b", class: Class::Normal, run_start: false, warm: false, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", tenant: "",
+ no_kv_guard: false, max_tokens: 0 }), Some(false));
+        assert_eq!(r.grant("http://e", &GrantReq { session: "a", class: Class::Normal, run_start: false, warm: true, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", tenant: "",
+ no_kv_guard: false, max_tokens: 0 }), Some(true));
         // a ends its run clean: the lease parks; the parked holder takes it
         // back within grace, and b waits for the park grace to pass.
         r.note_turn_end("http://e", "a", false, 1200, 600);
-        assert_eq!(r.grant("http://e", &GrantReq { session: "a", class: Class::Normal, run_start: true, warm: true, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", no_kv_guard: false, max_tokens: 0 }), Some(true), "parked holder");
-        assert_eq!(r.grant("http://e", &GrantReq { session: "b", class: Class::Normal, run_start: false, warm: false, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", no_kv_guard: false, max_tokens: 0 }), Some(false), "park grace");
+        assert_eq!(r.grant("http://e", &GrantReq { session: "a", class: Class::Normal, run_start: true, warm: true, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", tenant: "",
+ no_kv_guard: false, max_tokens: 0 }), Some(true), "parked holder");
+        assert_eq!(r.grant("http://e", &GrantReq { session: "b", class: Class::Normal, run_start: false, warm: false, uncached_tokens: 0, max_queue_s: None, run_id: "", fairness_group: "", tenant: "",
+ no_kv_guard: false, max_tokens: 0 }), Some(false), "park grace");
         // The timer wake is a real duration, and tick runs every engine.
         let rt = r.get("http://e").unwrap();
         assert!(rt.wake_after() <= Duration::from_secs(5));
@@ -1410,6 +1553,8 @@ mod tests {
             max_queue_s: None,
             run_id: "",
             fairness_group: "",
+            tenant: "",
+
             no_kv_guard: false,
             max_tokens: 0, };
         assert_eq!(r.grant("http://e", &g), Some(true));
@@ -1453,6 +1598,8 @@ mod tests {
                 max_queue_s: mq,
                 run_id: "r1",
                 fairness_group: "team",
+                tenant: "",
+
                 no_kv_guard: true,
                 max_tokens: 0,
             }
