@@ -364,7 +364,7 @@ pub struct EngineRuntime {
     /// Notified on every event so the engine timer wakes and re-arms.
     pub kicked: tokio::sync::Notify,
     /// The tunables this engine was created with (warm model sizing).
-    settings: SchedulerSettings,
+    settings: Mutex<SchedulerSettings>,
     /// The LRU warm model refreshed from telemetry polls: the dashboard's
     /// entry-limit suggestion reads it, so it lives with the runtime.
     warm_model: Mutex<Option<CacheModel>>,
@@ -384,7 +384,7 @@ impl EngineRuntime {
             telemetry: tokio::sync::Mutex::new(EngineTelemetry::new(settings)),
             timer_running: AtomicBool::new(false),
             kicked: tokio::sync::Notify::new(),
-            settings: settings.clone(),
+            settings: Mutex::new(settings.clone()),
             warm_model: Mutex::new(None),
         }
     }
@@ -401,6 +401,7 @@ impl EngineRuntime {
             // Keep the dashboard's warm model current: capacity from the pool,
             // entry caps and entries-per-conversation from the counters.
             {
+                let sched_settings = self.settings.lock_or_recover();
                 let mut wm = self.warm_model.lock_or_recover();
                 let (cap, source) = CacheModel::resolve_capacity(
                     tel.cache.as_ref().map(|c| c.pool_positions),
@@ -414,7 +415,7 @@ impl EngineRuntime {
                         EvictRule::HalogenKeepNewest,
                         cap,
                         source,
-                        &self.settings,
+                        &sched_settings,
                     )
                 });
                 if let Some(c) = &tel.cache {
@@ -565,10 +566,18 @@ impl SchedulerRegistry {
         self.enabled.load(Ordering::Relaxed)
     }
 
-    /// Replace the settings (config reload). Existing engines keep their
-    /// lease state; new passes read the new tunables.
+    /// Replace the settings (config reload). The push reaches every live
+    /// engine (design D7): the engine's own copy for the next pass, the
+    /// place-book grace, and the copy the telemetry poll builds its warm
+    /// model from. Lease state itself survives; only the knobs move.
     pub fn set_settings(&self, settings: SchedulerSettings) {
-        *self.settings.lock_or_recover() = settings;
+        *self.settings.lock_or_recover() = settings.clone();
+        for rt in self.engines.lock_or_recover().values() {
+            *rt.settings.lock_or_recover() = settings.clone();
+            let mut st = rt.state.lock_or_recover();
+            st.engine.settings = settings.clone();
+            st.places = PlaceBook::new(Duration::from_secs(settings.retry_place_grace_s));
+        }
     }
 
     /// A settings snapshot.
@@ -1471,6 +1480,37 @@ mod tests {
         );
         assert!(u1 > 0.0, "the active lease charged the pool");
         assert_eq!(u1, u2, "both engines read the one row");
+    }
+
+    #[test]
+    fn reload_updates_live_engines() {
+        // Task 7.1 (D7): a config reload pushes the new tunables into every
+        // live engine — the engine's own copy, the place-book grace, and the
+        // runtime copy the telemetry poll sizes from — while lease state
+        // survives.
+        let r = reg();
+        assert_eq!(
+            r.sync_backend("http://e", Some(SchedulerMode::Lease), Some(2)),
+            SchedulerKind::Lease
+        );
+        let rt = r.get("http://e").unwrap();
+        let before = r.settings();
+        let mut next = before.clone();
+        next.park_grace_s.normal = before.park_grace_s.normal + 30;
+        next.retry_place_grace_s = before.retry_place_grace_s + 5;
+        r.set_settings(next.clone());
+        let st = rt.state.lock_or_recover();
+        assert_eq!(
+            st.engine.settings.park_grace_s.normal,
+            next.park_grace_s.normal,
+            "the live engine reads the new park grace"
+        );
+        drop(st);
+        assert_eq!(
+            rt.settings.lock_or_recover().retry_place_grace_s,
+            next.retry_place_grace_s,
+            "the runtime copy moved too"
+        );
     }
 
     #[test]

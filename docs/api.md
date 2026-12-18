@@ -60,6 +60,9 @@ Model aliases and Olla-style paths (`/olla/openai/v1/...`) are covered in [Confi
 | `X-Session-Priority` | `low`, `high` or `top` — see [Session labels & priority](scheduling.md#session-labels--priority) |
 | `X-Redact-Log` | keep this request's text out of the conversation log (presence is the flag) — see [Request log](request-log.md) |
 | `X-Compaction`, `X-Compaction-Of` | mark a context-summarization call and name its conversation — see [Context compaction](scheduling.md#context-compaction) |
+| `X-Max-Queue-Seconds` | a `low`/`background` run start gives up and answers `429` after this many seconds waiting (lease mode) — see [Scheduling](scheduling.md) |
+| `X-No-Kv-Guard` | this run start skips the KV-headroom guard (lease mode). Only an authenticated tenant's claim counts; keyless traffic is treated as if absent |
+| `X-Fairness-Group` | book this conversation in another fairness group (lease mode). Only an authenticated tenant's claim counts; keyless traffic is treated as if absent |
 
 Every other header is forwarded to the backend untouched (a tenant key is stripped first).
 

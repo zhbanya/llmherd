@@ -3985,6 +3985,22 @@ enum LeaseHold {
 /// `X-Max-Queue-Seconds` the registry reports, the late hold ending, the
 /// engine leaving lease mode) answer through [`crate::scheduler::harness`]
 /// and mark the queue place for a retry inside `Retry-After` + grace.
+/// The queue-control header claims after the tenant test (design D8): an
+/// unauthenticated request's `X-No-Kv-Guard` / `X-Fairness-Group` count as
+/// absent — only an authenticated tenant may name its fairness group or
+/// waive the KV guard for itself.
+fn queue_control_claims(
+    authed: bool,
+    no_kv_guard: bool,
+    fairness_group: &str,
+) -> (bool, &str) {
+    if authed {
+        (no_kv_guard, fairness_group)
+    } else {
+        (false, "")
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // one queued lease request's fact sheet
 async fn lease_queue_hold(
     state: &Arc<AppState>,
@@ -4018,8 +4034,14 @@ async fn lease_queue_hold(
         false,
     );
     let uncached = if run_start { (task.body.len() / 4) as u64 } else { 0 };
-    let no_kv_guard = hdr("x-no-kv-guard").is_some();
-    let fairness_group = hdr("x-fairness-group").unwrap_or("");
+    // Queue-control headers need an authenticated tenant (design D8, same
+    // rule as `X-Session-Priority` claims): a keyless request's claims are
+    // ignored as absent — it gets no say in the order everyone else queues in.
+    let (no_kv_guard, fairness_group) = queue_control_claims(
+        task.key_label.is_some(),
+        hdr("x-no-kv-guard").is_some(),
+        hdr("x-fairness-group").unwrap_or(""),
+    );
     let mut hold = Hold::new(&profile, body_streams(&task.body));
     let started = std::time::Instant::now();
     let mut early = false;
@@ -9705,6 +9727,16 @@ mod tests {
             rid: 1,
             redact_text: false,
         }
+    }
+
+    #[test]
+    fn kv_guard_header_needs_tenant() {
+        // Task 7.2 (D8): the queue-control headers count only for an
+        // authenticated tenant — keyless claims read as absent, so a stranger
+        // cannot waive the KV guard or pick its fairness group.
+        assert_eq!(queue_control_claims(true, true, "agents"), (true, "agents"));
+        assert_eq!(queue_control_claims(false, true, "agents"), (false, ""));
+        assert_eq!(queue_control_claims(true, false, ""), (false, ""));
     }
 
     #[test]

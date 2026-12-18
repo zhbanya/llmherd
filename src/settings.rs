@@ -312,6 +312,11 @@ pub fn reload(state: &Arc<AppState>) -> Result<usize, String> {
     if !fixed {
         apply_backends(state, &list);
     }
+    // The scheduler picks up the new file too (design D7): the tunables are
+    // pushed into every live engine, and the per-backend `scheduler:` pins
+    // rode into the backend list above — the next probe re-resolves them.
+    state.scheduler.set_settings(eff.scheduler.clone().unwrap_or_default());
+    state.scheduler.set_enabled(true);
     Ok(n)
 }
 
@@ -507,6 +512,9 @@ pub fn apply_backends(state: &Arc<AppState>, list: &[Backend]) {
             .map(|n| n.trim().to_string())
             .filter(|n| !n.is_empty());
         b.token = entry.token.clone().filter(|t| !t.is_empty());
+        // The scheduler pin rides the list (design D7): a reload re-resolves
+        // each backend's mode from the new file on the next probe.
+        b.scheduler_mode = entry.scheduler;
         b.redact_log = entry.redact_log;
         if let Some(pinned) = crate::dispatcher::ApiSet::from_kind(entry.kind.as_deref()) {
             b.forced_api = pinned;
