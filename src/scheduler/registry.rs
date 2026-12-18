@@ -552,6 +552,22 @@ impl SchedulerRegistry {
         v
     }
 
+    /// Queued requests per lease engine. The dispatcher counts a lease queue
+    /// as occupied capacity when it picks where the next request goes: the
+    /// engine owns the wait, but the work is already assigned there
+    /// (design D1). The runtime arcs are cloned out of the map before their
+    /// state locks, so no registry lock is held across them.
+    pub fn pending_map(&self) -> std::collections::HashMap<String, usize> {
+        let rts: Vec<Arc<EngineRuntime>> =
+            self.engines.lock_or_recover().values().cloned().collect();
+        rts.iter()
+            .map(|rt| {
+                let n = rt.state.lock_or_recover().engine.queue.len();
+                (rt.url.clone(), n)
+            })
+            .collect()
+    }
+
     /// The dispatcher's per-request seam: register the session, run a pass,
     /// and answer whether this session may occupy a slot now. `Some(true)`
     /// means the scheduler leased a slot and dispatched the turn — the

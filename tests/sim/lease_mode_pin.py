@@ -4,7 +4,7 @@ wait / steal / give-up checks on mock Halogen engines.
 
     python3 tests/sim/lease_mode_pin.py [path/to/llmherd]
 
-Exit code is the number of failed checks. Three scenes, each on its own mocks:
+Exit code is the number of failed checks. Four scenes, each on its own mocks:
 
   A  pin and full-engine queue (4-slot engine A, a second idle engine B):
      a session that leased on A keeps coming back to A while A is full and B
@@ -15,6 +15,11 @@ Exit code is the number of failed checks. Three scenes, each on its own mocks:
      `high` request steals only once the steal test actually passes (the wait
      is given a long `X-Tool-Timeout`, so `T_rem` is fake-long).
   C  `max_queue_s` exceeded answers 429 with `Retry-After` and `X-Queue-Stall`.
+  D  head-of-line on a 2-slot engine at slow-steal settings (`k_same: 50`,
+     `min_steal_s: 30`): two HELD holders and two normal turns queued behind
+     them — the holders' tool-result turns complete within 2 s on their own
+     engine and never on the idle second one, and the queued turns then run
+     (H1: lease-queued requests consume no fair capacity; design D1).
 """
 import os
 import sys
@@ -238,12 +243,73 @@ def scene_d(proxy, mock, rep):
     _ = (filler, others)
 
 
+# --------------------------------------------------------------- scene D ---
+
+def scene_e(proxy, mocks, rep):
+    """H1 head-of-line: turns queued on a full lease engine own no fair
+    capacity — a HELD holder's tool-result turn completes in under 2 s and
+    never lands on the idle second engine."""
+    a, b = mocks
+    # B starts offline so the queued turns are chosen onto A's lease queue.
+    b.online = False
+    wait_for(lambda: len([x for x in proxy.overview().get("backends", [])
+                          if x.get("online")]) < 2, timeout=40)
+    if not wait_lease_mode(proxy):
+        rep.check("scene D resolved to lease mode", False,
+                  proxy.backend().get("scheduler"))
+        return
+    holders = []
+    ok = True
+    for i in range(2):
+        s = f"hol-{i}"
+        r = tool_turn(proxy, s, tok=1200, tool_timeout=120)
+        ok = ok and r.code == 200
+        holders.append(s)
+    rep.check("both holders went HELD on A", ok and len(held_slots(proxy)) == 2,
+              held_slots(proxy))
+    import threading
+    qres = {}
+
+    def q(n):
+        qres[n] = proxy.chat(f"queue-{n}", "halogen-mock", key=KEY, timeout=90,
+                             mock={"Prefill-Tok": 800, "Decode-Tok": 6})
+
+    t1 = threading.Thread(target=q, args=(1,))
+    t2 = threading.Thread(target=q, args=(2,))
+    t1.start()
+    t2.start()
+    time.sleep(1.5)  # they are chosen onto A and wait on its lease queue
+    # B comes up and idles: the held holders' follow-ups must still return to A.
+    b.online = True
+    wait_for(lambda: len([x for x in proxy.overview().get("backends", [])
+                          if x.get("online")]) >= 2, timeout=40)
+    a0, b0 = len(turns(a)), len(turns(b))
+    t0 = time.time()
+    r1 = result_turn(proxy, holders[0])
+    dt = time.time() - t0
+    rep.check("the HELD holder's tool-result turn completes within 2 s",
+              r1.code == 200 and dt < 2.0, f"code={r1.code} took {dt:.2f}s")
+    rep.check("the result turn ran on A, never on the idle second engine",
+              len(turns(a)) > a0 and len(turns(b)) == b0,
+              f"A {a0}->{len(turns(a))} B {b0}->{len(turns(b))}")
+    t0 = time.time()
+    r2 = result_turn(proxy, holders[1])
+    dt2 = time.time() - t0
+    rep.check("the second holder returns the same way",
+              r2.code == 200 and dt2 < 2.0, f"code={r2.code} took {dt2:.2f}s")
+    t1.join(timeout=90)
+    t2.join(timeout=90)
+    codes = [qres.get(n).code if qres.get(n) else 0 for n in (1, 2)]
+    rep.check("the queued turns then ran (no head-of-line left behind)",
+              codes == [200, 200], f"codes={codes}")
+
+
 def main():
     binary = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "target/debug/llmherd")
     if not os.path.exists(binary):
         print(f"no proxy binary at {binary}; run `cargo build` first")
         return 2
-    rep = M.Report("lease_mode_pin — pins, full-engine queue, offline migration, tool waits")
+    rep = M.Report("lease_mode_pin — pins, full-engine queue, offline migration, tool waits, head-of-line")
 
     # Scene A/B: two 4-slot lease engines behind one proxy.
     a = M.boot(port=11976, slots=4, pool=20000, prefill_tps=5000, decode_tps=500,
@@ -272,9 +338,26 @@ def main():
         rep.check("scene B proxy booted", False, p2.tail(20))
     p2.stop()
     c.shutdown()
-    for f in ("/tmp/pin_a.calls.jsonl", "/tmp/pin_b.calls.jsonl", "/tmp/pin_c.calls.jsonl"):
+
+    # Scene D: two 2-slot engines at slow-steal settings (H1 head-of-line).
+    sched_e = dict(SCHED, k_same=50, min_steal_s=30)
+    e = M.boot(port=11979, slots=2, pool=20000, prefill_tps=5000, decode_tps=500,
+               calls="/tmp/pin_e.calls.jsonl")
+    f = M.boot(port=11980, slots=2, pool=20000, prefill_tps=5000, decode_tps=500,
+               calls="/tmp/pin_f.calls.jsonl")
+    p3 = M.Proxy(binary, 11962, [(e.url, "lease"), (f.url, "lease")],
+                 scheduler=sched_e, tenants=[{"name": "pin", "keys": [KEY]}])
+    if p3.start(60):
+        scene_e(p3, (e, f), rep)
+    else:
+        rep.check("scene D proxy booted", False, p3.tail(20))
+    p3.stop()
+    e.shutdown()
+    f.shutdown()
+    for f_ in ("/tmp/pin_a.calls.jsonl", "/tmp/pin_b.calls.jsonl", "/tmp/pin_c.calls.jsonl",
+               "/tmp/pin_e.calls.jsonl", "/tmp/pin_f.calls.jsonl"):
         try:
-            os.remove(f)
+            os.remove(f_)
         except OSError:
             pass
     return rep.failed()

@@ -1997,6 +1997,7 @@ fn pick_sticky_backend(
     backends: &[BackendStatus],
     min_conns: usize,
     top: bool,
+    occ: &dyn Fn(usize) -> usize,
 ) -> Option<usize> {
     let ttl = std::time::Duration::from_secs(
         state
@@ -2023,7 +2024,7 @@ fn pick_sticky_backend(
             .copied()
             .find(|&i| backends[i].url == a.backend_url)
     })?;
-    if !top && !hard && backends[idx].active_requests > min_conns + lag as usize {
+    if !top && !hard && occ(idx) > min_conns + lag as usize {
         state
             .metrics
             .inc(&crate::metrics::AFFINITY_DECISIONS, &["moved"], 1.0);
@@ -4185,6 +4186,12 @@ pub async fn run_worker(state: Arc<AppState>) {
                 .collect();
             // Taken before the backends lock: the policy lock is a leaf.
             let policy = state.model_policy();
+            // Lease mode replaces fair eligibility (design D1): a registered
+            // lease engine gates its work on its own pass alone — fair
+            // capacity, slot holds and the low gate never apply to it. The
+            // engine's queue counts as its occupancy for the round-robin.
+            let lease_occ: std::collections::HashMap<String, usize> =
+                state.scheduler.pending_map();
             let mut backends = state.backends.lock_or_recover();
             // Slots kept free for sessions mid-cycle (see `SlotHold`): for
             // every other session the backend is that much fuller this round.
@@ -4424,20 +4431,24 @@ pub async fn run_worker(state: Arc<AppState>) {
                             .enumerate()
                             .filter(|(i, b)| {
                                 let online = b.is_online;
+                                let lease_engine = lease_occ.contains_key(&b.url);
                                 let (cap, detected) = state.backend_capacity(b);
                                 // `top` outranks every hold: it is first on
-                                // the whole board.
-                                let (held, held_model) = if task_ref.priority == Priority::Top {
-                                    (0, 0)
-                                } else {
-                                    held_for_others(
-                                        &holds,
-                                        &b.url,
-                                        pending_session_key.as_ref(),
-                                        model_key.as_deref(),
-                                    )
-                                };
+                                // the whole board. A lease engine answers with
+                                // its lease pass, so fair holds never apply.
+                                let (held, held_model) =
+                                    if task_ref.priority == Priority::Top || lease_engine {
+                                        (0, 0)
+                                    } else {
+                                        held_for_others(
+                                            &holds,
+                                            &b.url,
+                                            pending_session_key.as_ref(),
+                                            model_key.as_deref(),
+                                        )
+                                    };
                                 let free = metadata
+                                    || lease_engine
                                     || (over_cap.as_deref() == Some(b.url.as_str())
                                         && b.active_requests == cap as usize)
                                     || backend_has_capacity_held(
@@ -4794,12 +4805,23 @@ pub async fn run_worker(state: Arc<AppState>) {
                                         eligible_indices
                                             .iter()
                                             .copied()
-                                            .filter(|&i| &backends[i].url == url)
+                                            .filter(|&i| {
+                                                backends[i].url == *url
+                                                    || lease_occ.contains_key(&backends[i].url)
+                                            })
                                             .collect()
                                     }
-                                    LowAdmission::Parked => Vec::new(),
+                                    // A fair-mode park never bars a lease
+                                    // engine: that engine admits low on its
+                                    // own load rule.
+                                    LowAdmission::Parked => eligible_indices
+                                        .iter()
+                                        .copied()
+                                        .filter(|&i| lease_occ.contains_key(&backends[i].url))
+                                        .collect(),
                                     // Not admitted (or its backend is gone):
-                                    // the gate decides, backend by backend.
+                                    // the gate decides, backend by backend —
+                                    // and only for fair backends.
                                     _ => {
                                         low_admits = true;
                                         eligible_indices
@@ -4807,6 +4829,9 @@ pub async fn run_worker(state: Arc<AppState>) {
                                             .copied()
                                             .filter(|&i| {
                                                 let b = &backends[i];
+                                                if lease_occ.contains_key(&b.url) {
+                                                    return true;
+                                                }
                                                 let (held, _) =
                                                     held_for_others(&holds, &b.url, None, None);
                                                 low_gate_open(
@@ -4906,10 +4931,16 @@ pub async fn run_worker(state: Arc<AppState>) {
                                 .charge(now);
                         }
 
-                        // Round-Robin among eligible backends with min connections
+                        // Round-Robin among eligible backends with min
+                        // connections. A lease engine's occupancy is its lease
+                        // queue, not `active_requests` (design D1).
+                        let occ_at = |i: usize| -> usize {
+                            backends[i].active_requests
+                                + lease_occ.get(&backends[i].url).copied().unwrap_or(0)
+                        };
                         let min_conns = eligible_indices
                             .iter()
-                            .map(|&i| backends[i].active_requests)
+                            .map(|&i| occ_at(i))
                             .min()
                             .unwrap();
                         // Sticky routing: keep a conversation on the backend that
@@ -4923,12 +4954,13 @@ pub async fn run_worker(state: Arc<AppState>) {
                                 &backends,
                                 min_conns,
                                 task_prio == Priority::Top,
+                                &occ_at,
                             )
                         });
                         let mut candidates_backends: Vec<usize> = eligible_indices
                             .iter()
                             .cloned()
-                            .filter(|&i| backends[i].active_requests == min_conns)
+                            .filter(|&i| occ_at(i) == min_conns)
                             .collect();
                         // Among equals, keep away from a backend busy with a
                         // review: it would share the GPU with it.
@@ -4947,23 +4979,23 @@ pub async fn run_worker(state: Arc<AppState>) {
                             .last_backend_idx
                             .store(last_idx, std::sync::atomic::Ordering::Relaxed);
                         if !metadata {
-                            backends[selected_backend_idx].last_user_ms = crate::tenants::now_ms();
-                            backends[selected_backend_idx].active_requests += 1;
-                            if let Some(ref m) = task.requested_model {
-                                let k = model_concurrency_key(m);
-                                *backends[selected_backend_idx]
-                                    .active_by_model
-                                    .entry(k)
-                                    .or_insert(0) += 1;
+                            let bs = &mut backends[selected_backend_idx];
+                            bs.last_user_ms = crate::tenants::now_ms();
+                            bs.current_model = task.requested_model.clone();
+                            // A request queued on the lease path does not own
+                            // a backend yet: the lease hold charges capacity
+                            // when the grant opens (design D1). Fair backends
+                            // pay at selection, as always.
+                            if !lease_occ.contains_key(&bs.url) {
+                                bs.active_requests += 1;
+                                if let Some(ref m) = task.requested_model {
+                                    let k = model_concurrency_key(m);
+                                    *bs.active_by_model.entry(k).or_insert(0) += 1;
+                                }
+                                let busy =
+                                    bs.active_requests + holds_on(state.as_ref(), &bs.url);
+                                note_backend_load(state.as_ref(), &bs.url, busy);
                             }
-                            backends[selected_backend_idx].current_model =
-                                task.requested_model.clone();
-                            note_backend_load(
-                                state.as_ref(),
-                                &backends[selected_backend_idx].url,
-                                backends[selected_backend_idx].active_requests
-                                    + holds_on(state.as_ref(), &backends[selected_backend_idx].url),
-                            );
                         }
                         if let Some(k) = task.session_key.as_ref().filter(|_| low_session.is_some()) {
                             state.low_sessions.lock_or_recover().insert(
@@ -5181,7 +5213,11 @@ pub async fn run_worker(state: Arc<AppState>) {
                     // events all drive the registry seam. A fair-mode backend
                     // has no runtime here and the block below never runs.
                     let lease_rt = state_clone.scheduler.get(&backend_url);
+                    let lease_engine = lease_rt.is_some();
                     let mut lease_early = false;
+                    // A lease request is charged only when its grant opens;
+                    // until then it owns no backend (design D1).
+                    let mut lease_charged = false;
                     let mut lease_answered = false;
                     let mut lease_session: Option<String> = None;
                     if let Some(rt) = &lease_rt {
@@ -5220,6 +5256,31 @@ pub async fn run_worker(state: Arc<AppState>) {
                         {
                             LeaseHold::Granted { early } => {
                                 lease_early = early;
+                                // The lease opened: the request now occupies
+                                // the backend, so capacity and the load signal
+                                // are charged here — not at selection.
+                                lease_charged = true;
+                                if !metadata {
+                                    let busy = {
+                                        let mut bs =
+                                            state_clone.backends.lock_or_recover();
+                                        match bs.iter_mut().find(|b| b.url == backend_url) {
+                                            Some(b) => {
+                                                b.active_requests += 1;
+                                                if let Some(ref m) = task.requested_model {
+                                                    let k = model_concurrency_key(m);
+                                                    *b.active_by_model.entry(k).or_insert(0) += 1;
+                                                }
+                                                b.active_requests
+                                                    + holds_on(&state_clone, &b.url)
+                                            }
+                                            None => 0,
+                                        }
+                                    };
+                                    if busy > 0 {
+                                        note_backend_load(&state_clone, &backend_url, busy);
+                                    }
+                                }
                                 // Design D6: the session now leases a slot
                                 // here — pin its turns to this engine while
                                 // the engine is online (sticky lag no longer
@@ -5860,8 +5921,10 @@ pub async fn run_worker(state: Arc<AppState>) {
                     {
                         let mut backends = state_clone.backends.lock_or_recover();
                         let b = &mut backends[backend_idx];
-                        // Metadata reads were never accounted at dispatch.
-                        if !metadata {
+                        // Metadata reads were never accounted at dispatch, and
+                        // a lease-held request that never got its grant never
+                        // owned the backend (design D1).
+                        if !metadata && (!lease_engine || lease_charged) {
                             // A long request ending starts the review's quiet
                             // window, not the moment it began.
                             b.last_user_ms = crate::tenants::now_ms();
@@ -9787,6 +9850,179 @@ mod tests {
         assert!(!text.contains("llmherd_waste_share"), "fair exports no waste");
     }
 
+    #[tokio::test]
+    async fn lease_backend_skips_fair_gates() {
+        // Design D1: a lease engine takes work even when it reads full for
+        // fair capacity. The lease pass gates it — the fair capacity check
+        // must not park the request behind a phantom generation.
+        let (url, mock) = spawn_mock_backend(QWEN_V1_MODELS, None).await;
+        let state = new_test_state_cap(vec![url.clone()], 1);
+        {
+            let mut backends = state.backends.lock_or_recover();
+            backends[0].is_online = true;
+            backends[0].api_type = BackendApiType::OpenAi;
+            backends[0].available_models = Arc::new(set(&["qwen3.8-27b"]));
+            backends[0].scheduler_mode = Some(crate::config::SchedulerMode::Lease);
+            // Fair-wise the single slot is taken.
+            backends[0].active_requests = 1;
+        }
+        state.scheduler.set_enabled(true);
+        state
+            .scheduler
+            .sync_backend(&url, Some(crate::config::SchedulerMode::Lease), Some(4));
+        let mut rx = enqueue_qwen_request(&state);
+        let worker = tokio::spawn(run_worker(state.clone()));
+        // The request reaches the client through the lease grant: the engine
+        // had four free lease slots and admitted it directly.
+        let part = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("no response from the lease engine")
+            .expect("channel closed");
+        assert!(matches!(part, ResponsePart::Status(StatusCode::OK, _)), "expected an OK status part");
+        let mut seen_ok = true;
+        while let Ok(p) = rx.try_recv() {
+            if let ResponsePart::Status(s, _) = p {
+                seen_ok = s == StatusCode::OK;
+            }
+        }
+        assert!(seen_ok);
+        {
+            let bs = state.backends.lock_or_recover();
+            assert_eq!(bs[0].processed_count, 1, "the lease engine served it");
+        }
+        assert!(state.queues.lock_or_recover().values().all(|q| q.is_empty()));
+        worker.abort();
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn lease_queue_not_counted_in_active_requests() {
+        // Design D1: a request waiting in the lease queue owns no backend —
+        // `active_requests` stays untouched until the grant opens, and the
+        // fair charge lands on the engine queue instead.
+        let (url, mock) = spawn_mock_backend(QWEN_V1_MODELS, None).await;
+        let state = new_test_state_cap(vec![url.clone()], 1);
+        {
+            let mut backends = state.backends.lock_or_recover();
+            backends[0].is_online = true;
+            backends[0].api_type = BackendApiType::OpenAi;
+            backends[0].available_models = Arc::new(set(&["qwen3.8-27b"]));
+            backends[0].scheduler_mode = Some(crate::config::SchedulerMode::Lease);
+        }
+        state.scheduler.set_enabled(true);
+        state
+            .scheduler
+            .sync_backend(&url, Some(crate::config::SchedulerMode::Lease), Some(1));
+        // The engine's only slot is leased to s0 — the queued request waits.
+        use crate::scheduler::registry::GrantReq;
+        let s0 = GrantReq {
+            session: "s0",
+            class: crate::scheduler::engine::Class::Normal,
+            run_start: true,
+            warm: true,
+            uncached_tokens: 0,
+            max_queue_s: None,
+            run_id: "",
+            fairness_group: "",
+            no_kv_guard: false,
+        };
+        assert_eq!(state.scheduler.grant(&url, &s0), Some(true));
+        let _rx = enqueue_qwen_request(&state);
+        let worker = tokio::spawn(run_worker(state.clone()));
+        // Leave the fair queue into the lease queue.
+        let drained = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if state.queues.lock_or_recover().values().all(|q| q.is_empty()) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(drained.is_ok(), "the request never left the fair queue");
+        let bs = state.backends.lock_or_recover();
+        assert_eq!(bs[0].active_requests, 0, "the queue hold owns no backend");
+        drop(bs);
+        assert_eq!(
+            state.scheduler.pending_map().get(&url).copied(),
+            Some(1),
+            "it sits in the lease queue"
+        );
+        worker.abort();
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn hard_pin_beats_fair_capacity() {
+        // Design D1/D6: a hard-pinned session returns to its engine even when
+        // both engines read full for fair capacity; the turn waits in the
+        // lease queue instead of failing or drifting.
+        let (url0, mock0) = spawn_mock_backend(QWEN_V1_MODELS, None).await;
+        let url1 = "http://fair-full:1234".to_string();
+        let state = new_test_state_cap(vec![url0.clone(), url1.clone()], 1);
+        {
+            let mut backends = state.backends.lock_or_recover();
+            for b in backends.iter_mut() {
+                b.is_online = true;
+                b.api_type = BackendApiType::OpenAi;
+                b.available_models = Arc::new(set(&["qwen3.8-27b"]));
+                // Both engines are full for fair capacity.
+                b.active_requests = 1;
+            }
+            backends[0].scheduler_mode = Some(crate::config::SchedulerMode::Lease);
+        }
+        state.scheduler.set_enabled(true);
+        state
+            .scheduler
+            .sync_backend(&url0, Some(crate::config::SchedulerMode::Lease), Some(4));
+        let k = key("thread", "qwen3.8-27b");
+        record_affinity(&state, &k, &url0);
+        pin_engine(&state, &k, &url0);
+        let (tx, mut rx) = mpsc::channel(32);
+        let body = Bytes::from(r#"{"model":"qwen3.8-27b","messages":[]}"#);
+        state
+            .queued_bytes
+            .fetch_add(body.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        state
+            .queues
+            .lock_or_recover()
+            .entry("tester".to_string())
+            .or_default()
+            .push_back(Task {
+                kind: None,
+                link: None,
+                method: Method::POST,
+                queue_ms: crate::convlog::now_unix_millis(),
+                conv_key: "t·1".into(),
+                tools: vec![],
+                path: "/v1/chat/completions".into(),
+                headers: HeaderMap::new(),
+                body,
+                responder: tx,
+                requested_model: Some("qwen3.8-27b".into()),
+                stuck_warned: false,
+                cache_passes: 0,
+                queued_at: std::time::Instant::now(),
+                key_label: None,
+                session_key: Some(k),
+                session_label: None,
+                priority: Default::default(),
+                rid: 1,
+                redact_text: false,
+            });
+        let worker = tokio::spawn(run_worker(state.clone()));
+        let part = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("the pinned turn never answered")
+            .expect("channel closed");
+        assert!(matches!(part, ResponsePart::Status(StatusCode::OK, _)), "expected an OK status part");
+        let bs = state.backends.lock_or_recover();
+        assert_eq!(bs[0].processed_count, 1, "the pinned engine served it");
+        drop(bs);
+        worker.abort();
+        mock0.abort();
+    }
+
     #[test]
     fn next_task_orders_normal_before_low_inside_a_queue() {
         let mut q: VecDeque<Task> = VecDeque::new();
@@ -9975,8 +10211,8 @@ mod tests {
         backends[0].active_requests = 1;
         let eligible = vec![0usize, 1];
         // Ordinary traffic moves on; `top` pays the overbook to stay home.
-        assert_eq!(pick_sticky_backend(&state, &k, &eligible, &backends, 0, false), None);
-        assert_eq!(pick_sticky_backend(&state, &k, &eligible, &backends, 0, true), Some(0));
+        assert_eq!(pick_sticky_backend(&state, &k, &eligible, &backends, 0, false, &|i| backends[i].active_requests), None);
+        assert_eq!(pick_sticky_backend(&state, &k, &eligible, &backends, 0, true, &|i| backends[i].active_requests), Some(0));
     }
 
     #[test]
@@ -10361,7 +10597,7 @@ mod tests {
         // Pinned: the lag bar is skipped, the turn queues behind its own
         // engine even with the other one idle.
         assert_eq!(
-            pick_sticky_backend(&state, &k, &eligible, &busy, 0, false),
+            pick_sticky_backend(&state, &k, &eligible, &busy, 0, false, &|i| busy[i].active_requests),
             Some(0),
             "a hard pin ignores the emptier engine"
         );
@@ -10373,12 +10609,12 @@ mod tests {
             .get_mut(&k)
             .unwrap()
             .hard = false;
-        assert_eq!(pick_sticky_backend(&state, &k, &eligible, &busy, 0, false), None);
+        assert_eq!(pick_sticky_backend(&state, &k, &eligible, &busy, 0, false, &|i| busy[i].active_requests), None);
         // Offline releases the pin entirely: normal eligibility routes the
         // next turn, and the pin never re-arms for the old engine.
         pin_engine(&state, &k, "http://127.0.0.1:11434");
         release_offline_engine_pins(&state, &["http://127.0.0.1:11434".to_string()]);
-        assert_eq!(pick_sticky_backend(&state, &k, &eligible, &busy, 0, false), None);
+        assert_eq!(pick_sticky_backend(&state, &k, &eligible, &busy, 0, false, &|i| busy[i].active_requests), None);
         // An unrelated pin stays: only the offline engine's pins die.
         let k2 = key("other", "m");
         pin_engine(&state, &k2, "http://127.0.0.1:11435");
@@ -10418,7 +10654,7 @@ mod tests {
         let mut busy = backends.clone();
         busy[0].active_requests = 1;
         assert_eq!(
-            pick_sticky_backend(&state, &k, &eligible, &busy, 0, false),
+            pick_sticky_backend(&state, &k, &eligible, &busy, 0, false, &|i| busy[i].active_requests),
             None
         );
 
@@ -10427,7 +10663,7 @@ mod tests {
             .sticky_lag
             .store(1, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
-            pick_sticky_backend(&state, &k, &eligible, &busy, 0, false),
+            pick_sticky_backend(&state, &k, &eligible, &busy, 0, false, &|i| busy[i].active_requests),
             Some(0)
         );
 
@@ -10435,7 +10671,7 @@ mod tests {
         state
             .sticky_lag
             .store(0, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(pick_sticky_backend(&state, &k, &[1], &backends, 0, false), None);
+        assert_eq!(pick_sticky_backend(&state, &k, &[1], &backends, 0, false, &|i| backends[i].active_requests), None);
 
         // Remembered for longer than the TTL: forgotten.
         state
@@ -10448,7 +10684,7 @@ mod tests {
             .unwrap()
             .last_use = std::time::Instant::now() - std::time::Duration::from_secs(30);
         assert_eq!(
-            pick_sticky_backend(&state, &k, &eligible, &backends, 0, false),
+            pick_sticky_backend(&state, &k, &eligible, &backends, 0, false, &|i| backends[i].active_requests),
             None
         );
 
@@ -10458,7 +10694,7 @@ mod tests {
             .sticky_ttl
             .store(1800, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
-            pick_sticky_backend(&state, &k, &eligible, &backends, 0, false),
+            pick_sticky_backend(&state, &k, &eligible, &backends, 0, false, &|i| backends[i].active_requests),
             Some(1)
         );
     }
