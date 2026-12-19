@@ -4251,6 +4251,11 @@ mod tests {
             json!({"url": "http://10.0.0.9:8000", "scheduler": "bogus"})).await.unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         assert_eq!(saved_mode("http://10.0.0.9:8000"), Some(None));
+        // The same refusal guards the add path: nothing is stored.
+        let res = call(post, "settings/backends",
+            json!({"url": "http://10.0.0.11:8000", "scheduler": "bogus"})).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(saved_mode("http://10.0.0.11:8000"), None);
     }
 
     #[tokio::test]

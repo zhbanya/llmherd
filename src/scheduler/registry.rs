@@ -1528,7 +1528,7 @@ mod tests {
 
     #[test]
     fn tool_calls_list_decides_hold() {
-        // Design D4: a non-empty tool_calls list holds the lease even when
+        // Design D6: a non-empty tool_calls list holds the lease even when
         // the finish reason says stop; the finish reason only decides when
         // no list could be read; a plain stop body ends the run.
         let stop_with_calls = br#"{"choices":[{"finish_reason":"stop","message":{"tool_calls":[{"function":{"name":"grep"}}]}}]}"#;
