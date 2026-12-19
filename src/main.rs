@@ -451,11 +451,13 @@ async fn main() {
             }
         }
     }
-    if let Some(sched) = file_cfg.settings.scheduler.clone() {
-        state.scheduler.set_settings(sched);
-        state.scheduler.set_enabled(true);
-        info!("Lease scheduler enabled (scheduler settings present)");
-    }
+    // The registry is on by default (design D7): the scheduler is live on any
+    // engine the probe finds slot-aware, with default tunables when the
+    // config carries no `scheduler:` block. Per-backend `scheduler:` pins
+    // and `auto` detection decide the mode per engine.
+    state.scheduler.set_settings(file_cfg.settings.scheduler.clone().unwrap_or_default());
+    state.scheduler.set_enabled(true);
+    info!("Lease scheduler enabled (per-backend mode: auto unless pinned)");
 
     for note in &legacy_notes {
         info!("{note}");

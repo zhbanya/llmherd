@@ -15,22 +15,22 @@
 
   const backends = [
     {
-      url: 'http://192.168.6.11:8731', online: true, api_type: 'OpenAI', active: 1, max: 4, processed: 1873,
+      url: 'http://192.168.6.11:8731', online: true, api_type: 'OpenAI', scheduler: 'lease', active: 1, max: 4, processed: 1873,
       current_model: 'Qwen3.8-Flash-Next', models_available: ['Qwen3.8-Flash-Next'], models_loaded: [],
       loaded_known: false, loaded_ctx: {}, can_control: false, active_op: null, results: [],
     },
     {
-      url: 'http://192.168.255.224:8000', online: true, api_type: 'OpenAI', active: 1, max: 1, processed: 942,
+      url: 'http://192.168.255.224:8000', online: true, api_type: 'OpenAI', scheduler: 'fair', active: 1, max: 1, processed: 942,
       current_model: 'Qwen3.8-27B', models_available: ['Gemma-4-12B', 'Qwen3.8-27B', 'Qwen3.8-27B-Instruct-Q6', 'Devstral-3-24B'],
       models_loaded: [], loaded_known: false, loaded_ctx: {}, can_control: false, active_op: null, results: [],
     },
     {
-      url: 'http://192.168.255.224:8001', online: true, api_type: 'OpenAI', active: 0, max: 1, processed: 311,
+      url: 'http://192.168.255.224:8001', online: true, api_type: 'OpenAI', scheduler: 'fair', active: 0, max: 1, processed: 311,
       current_model: null, models_available: ['Gemma-4-E4B'], models_loaded: [], redact_log: true,
       loaded_known: false, loaded_ctx: {}, can_control: false, active_op: null, results: [],
     },
     {
-      url: 'http://192.168.255.224:8002', online: false, api_type: 'OpenAI', active: 0, max: 1, processed: 58,
+      url: 'http://192.168.255.224:8002', online: false, api_type: 'OpenAI', scheduler: 'fair', active: 0, max: 1, processed: 58,
       current_model: null, models_available: ['BGE-M3'], models_loaded: [],
       loaded_known: false, loaded_ctx: {}, can_control: false, active_op: null, results: [],
     },

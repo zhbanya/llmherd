@@ -59,7 +59,6 @@ SCHED = {
     "low_prefill_max_stall_s": 1,
     "background_prefill_max_stall_s": 6,
     "prefill_gate_max_wait_s": 4,
-    "boost_after_s": 2,
     "low_boost_after_s": 3,
     "keepalive_s": 2,
     # `top` must not park the engine for the whole replay: release its slot

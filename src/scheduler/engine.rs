@@ -230,14 +230,17 @@ pub fn is_run_start(prev: Option<SessionState>) -> bool {
     prev.is_none_or(|s| s == SessionState::Idle)
 }
 
-/// [`is_run_start`] with the body cross-check: a request whose last message is
-/// a tool result answers a tool call, so it is mid-run even when the session
-/// looks `IDLE`.
-pub fn is_run_start_with_body(prev: Option<SessionState>, last_message_is_tool_result: bool) -> bool {
-    if last_message_is_tool_result {
-        return false;
+/// [`is_run_start`] with the body cross-check: the role of the last `messages`
+/// element is authoritative both ways — a tool result answers a tool call
+/// (mid-run) whatever the session state says, and any other role starts a new
+/// run even when the session looks mid-run. `None` (the body does not say)
+/// falls back to the session state.
+pub fn is_run_start_with_body(prev: Option<SessionState>, body_tool: Option<bool>) -> bool {
+    match body_tool {
+        Some(true) => false,
+        Some(false) => true,
+        None => is_run_start(prev),
     }
-    is_run_start(prev)
 }
 
 /// EWMA of a session's past run durations, `default_run_s` until the first run
@@ -288,6 +291,10 @@ pub struct Run {
     pub started_warm: bool,
     /// Turns taken so far.
     pub turns: u32,
+    /// The `low` starvation boost (`pass::apply_starvation_boost`): decided at
+    /// run start from the session's last-run-start clock, held until the run
+    /// ends. A boosted run ranks and is admitted as `normal`.
+    pub boosted: bool,
     /// The priority decision stored at the run start, fixed until run end
     /// (`policy.rs`). `None` until the policy has decided this run.
     pub decision: Option<RunDecision>,
@@ -301,6 +308,7 @@ impl Run {
             tau_s,
             started_warm,
             turns: 0,
+            boosted: false,
             decision: None,
         }
     }
@@ -325,6 +333,10 @@ pub struct Session {
     typical: TypicalRun,
     /// When the last response completed.
     pub last_turn_end: Option<Instant>,
+    /// When the last completed run started (`Run::started` of the run that
+    /// last ended) — the `low` starvation-boost clock. Updated as a run ends,
+    /// so a boosted run resets the clock for the next period.
+    pub last_run_start: Option<Instant>,
     /// Steal immunity until this instant, set on re-admission after an
     /// eviction (`evict_immunity_s`). Guards steal only, never eviction.
     pub immune_until: Option<Instant>,
@@ -351,6 +363,7 @@ impl Session {
             run: None,
             typical: TypicalRun::unknown(default_run_s),
             last_turn_end: None,
+            last_run_start: None,
             immune_until: None,
             evicted_at: None,
             tenant: String::new(),
@@ -394,6 +407,7 @@ impl Session {
         }
         self.state = SessionState::Idle;
         if let Some(run) = self.run.take() {
+            self.last_run_start = Some(run.started);
             self.typical.note_run(now.saturating_duration_since(run.started).as_secs_f64());
         }
     }
@@ -402,7 +416,9 @@ impl Session {
     pub fn note_disconnect(&mut self, now: Instant) {
         self.state = SessionState::Idle;
         self.last_turn_end = Some(now);
-        self.run = None;
+        if let Some(run) = self.run.take() {
+            self.last_run_start = Some(run.started);
+        }
         self.slot = None;
     }
 }
@@ -654,9 +670,10 @@ impl Engine {
         self.slots.len()
     }
 
-    /// Admission headroom `H = S - 1` (a one-slot engine has `H = 0`).
+    /// Admission headroom `H = floor(S / 2)` (spec "Low and background
+    /// admission": a one-slot engine has `H = 0`, a 4-slot engine `H = 2`).
     pub fn h(&self) -> usize {
-        self.s().saturating_sub(1)
+        self.s() / 2
     }
 
     /// `B`: busy (`ACTIVE` + `HELD`) leases.
@@ -672,6 +689,26 @@ impl Engine {
     /// `B_hi`: `ACTIVE` leases of `normal` or higher.
     pub fn b_hi(&self) -> usize {
         self.signals.b_hi
+    }
+
+    /// The level a comparison for this session uses: its run's stored policy
+    /// decision level — decisions, not raw classes, are what rank, evict and
+    /// take (spec "Rules that make the policy authoritative") — falling back
+    /// to the class table when no decision stands.
+    pub fn decision_level(&self, session: &str) -> i32 {
+        self.sessions
+            .get(session)
+            .and_then(|s| s.run.as_ref())
+            .and_then(|r| r.decision.as_ref())
+            .map(|d| d.level)
+            .unwrap_or_else(|| {
+                crate::scheduler::policy::class_level(
+                    self.sessions
+                        .get(session)
+                        .map(|s| s.class)
+                        .unwrap_or(Class::Normal),
+                )
+            })
     }
 
     /// `L_short`.
@@ -697,6 +734,36 @@ impl Engine {
     }
 
     /// Look a session up, creating it on first sight with its default typical.
+    /// Drop sessions that are IDLE, hold no lease, keep no residency, have
+    /// no queue entry, and last completed a turn more than `waste_horizon_s`
+    /// ago (spec "Session states": the map must not grow forever — one-turn
+    /// `anon-{rid}` sessions self-clean). Returns the dropped ids.
+    pub fn prune_idle(&mut self, now: Instant) -> Vec<String> {
+        let horizon = Duration::from_secs(self.settings.waste_horizon_s);
+        let gone: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| {
+                s.state == SessionState::Idle
+                    && s.last_turn_end.is_some_and(|t| now.saturating_duration_since(t) > horizon)
+            })
+            .filter(|(id, _)| {
+                !self.slots.iter().any(|sl| {
+                    sl.session.as_deref() == Some(id.as_str())
+                        || sl.resident.as_deref() == Some(id.as_str())
+                })
+            })
+            .filter(|(id, _)| {
+                !self.queue.iter().any(|q| q.session.as_str() == id.as_str())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &gone {
+            self.sessions.remove(id);
+        }
+        gone
+    }
+
     pub fn session_mut(&mut self, id: &str, class: Class) -> &mut Session {
         let default_run_s = self.settings.default_run_s as f64;
         let id = id.to_string();
@@ -786,9 +853,14 @@ mod tests {
         assert!(sess.note_request(now + Duration::from_secs(50), 0.0, false));
         assert_eq!(sess.run.as_ref().map(|r| r.turns), Some(1));
 
-        // Body cross-check: a tool-result body answers a tool call.
-        assert!(!is_run_start_with_body(Some(SessionState::Idle), true));
-        assert!(is_run_start_with_body(Some(SessionState::Idle), false));
+        // Body cross-check: the last message role is authoritative both
+        // ways; an unreadable body falls back to the session state.
+        assert!(!is_run_start_with_body(Some(SessionState::Idle), Some(true)));
+        assert!(is_run_start_with_body(Some(SessionState::Idle), Some(false)));
+        assert!(is_run_start_with_body(Some(SessionState::ToolWait), Some(false)), "body wins");
+        assert!(!is_run_start_with_body(Some(SessionState::ToolWait), None));
+        assert!(!is_run_start(Some(SessionState::ToolWait)));
+        assert!(is_run_start_with_body(None, None));
         // Typical run: unknown until a run ends, then history drives it.
         let mut sess = Session::new("s2".to_string(), Class::Low, 300.0);
         assert!(!sess.typical_known());
@@ -798,6 +870,63 @@ mod tests {
         sess.note_response(now + Duration::from_secs(120), false, 500);
         assert!(sess.typical_known());
         assert!((sess.typical_run_s() - 246.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn idle_sessions_pruned() {
+        // Task 9.2 (D9): IDLE + no lease + no residency + no queue entry,
+        // past `waste_horizon_s` — only then does a session leave the map.
+        let t = Instant::now();
+        let mut engine = Engine::new("http://e", 2, &Default::default());
+        let old = t - Duration::from_secs(engine.settings.waste_horizon_s + 60);
+        fn mk_idle(engine: &mut Engine, id: &str, old: Instant) {
+            let s = engine.session_mut(id, Class::Normal);
+            s.state = SessionState::Idle;
+            s.last_turn_end = Some(old);
+        }
+        mk_idle(&mut engine, "gone", old); // idle, unclaimed, past the horizon: pruned
+        mk_idle(&mut engine, "warm", old); // idle but its KV is resident: kept
+        engine.slots[0].resident = Some("warm".to_string());
+        mk_idle(&mut engine, "busy", old); // idle but a lease still names it: kept
+        engine.slots[1].session = Some("busy".to_string());
+        mk_idle(&mut engine, "waiting", old); // idle past the horizon but queued: kept
+        engine.queue.push_back(crate::scheduler::pass::QueuedRequest {
+            session: "waiting".to_string(),
+            tenant: "waiting".to_string(),
+            fairness_group: "default".to_string(),
+            arrived_at: t,
+            mid_run: false,
+            run_start: true,
+            warm: false,
+            max_queue_s: None,
+            reclaim: false,
+            uncached_tokens: 0,
+            bypass_prefill_gate: false,
+            boosted: false,
+        });
+        mk_idle(&mut engine, "recent", old); // idle but inside the horizon: kept
+        engine
+            .sessions
+            .get_mut("recent")
+            .unwrap()
+            .last_turn_end = Some(t - Duration::from_secs(engine.settings.waste_horizon_s / 2));
+        let pruned = engine.prune_idle(t);
+        assert_eq!(pruned, vec!["gone".to_string()]);
+        for keep in ["warm", "busy", "waiting", "recent"] {
+            assert!(engine.sessions.contains_key(keep), "{keep} must survive");
+        }
+    }
+
+    #[test]
+    fn h_is_half_slots() {
+        // Admission headroom H = floor(S/2) (spec "Low and background
+        // admission"), not S − 1: a 4-slot engine has H = 2, a 1-slot
+        // engine H = 0, a 7-slot engine H = 3.
+        let s = settings();
+        assert_eq!(Engine::new("http://e", 1, &s).h(), 0);
+        assert_eq!(Engine::new("http://e", 2, &s).h(), 1);
+        assert_eq!(Engine::new("http://e", 4, &s).h(), 2);
+        assert_eq!(Engine::new("http://e", 7, &s).h(), 3);
     }
 
     #[test]
@@ -865,7 +994,7 @@ mod tests {
         assert_eq!(engine.b(), 3, "ACTIVE + HELD, parked excluded");
         assert_eq!(engine.b_act(), 2, "turns in flight");
         assert_eq!(engine.b_hi(), 1, "only the normal ACTIVE counts");
-        assert_eq!(engine.h(), 3);
+        assert_eq!(engine.h(), 2, "H = floor(S/2)");
         // A one-slot engine has H = 0.
         let one = Engine::new("http://e", 1, &s);
         assert_eq!(one.h(), 0);

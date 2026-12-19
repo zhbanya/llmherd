@@ -1824,8 +1824,6 @@ function renderBackendStats(ov) {
         ? `<div class="lb-warm">warm: prompt-cache entries bind — try <code>HALOGEN_CACHE_ENTRIES ≈ ${esc(String(warm.entry_limit_suggestion))}</code></div>` : '')
       + '</td></tr>';
   };
-  const schedChip = b => b.scheduler
-    ? ` <span class="badge sched ${esc(b.scheduler)}" title="scheduler: ${esc(b.scheduler)} (auto resolves to what the slot probe supports)">${esc(b.scheduler)}</span>` : '';
   setHTML($('#ov-backends'), ov.backends.length ? `<table class="table table-striped">
     <tr><th>Backend</th><th class="num">Slots</th><th class="num">Requests</th><th class="num">Errors</th><th class="num">First token p50 / p95</th><th class="num">Gen tok/s</th><th class="num">Prefill tok/s</th><th class="num" title="share of prefill time lost re-reading evicted context">Waste</th><th>Output tok/s</th></tr>
     ${ov.backends.map(b => `<tr>
@@ -1873,6 +1871,13 @@ function typeBadge(t) {
   return `<span class="${cls}">${esc(t)}</span>`;
 }
 
+/** The scheduler-mode pill a backend row carries: the resolved mode, one
+ *  shared style, so Activity and Backends say it in the same colours. */
+function schedChip(b) {
+  return b.scheduler
+    ? ` <span class="badge sched ${esc(b.scheduler)}" title="scheduler: ${esc(b.scheduler)} (auto resolves to what the slot probe supports)">${esc(b.scheduler)}</span>` : '';
+}
+
 function opCell(b) {
   if (b.active_op) {
     return `<span class="op st-warn"><span class="spin"></span>${esc(b.active_op.verb)} ${esc(b.active_op.model)} · ${b.active_op.elapsed_secs}s</span>`;
@@ -1910,7 +1915,7 @@ function renderBackends(st) {
     const hiddenHere = new Set(b.models_hidden);
     let html = `<tr class="bk-row ${open ? 'open' : ''}" data-action="toggle-backend" data-url="${esc(b.url)}">
       <td><span class="caret">${ico(open ? 'chevron-down' : 'chevron-right')}</span><span class="sdot ${b.online ? 'on' : 'off'}"></span>${bkCell(b.url, true)}${b.disabled ? ' <span class="Label">disabled</span>' : ''}${c?.removed ? ' <span class="Label">removed — gone after a restart</span>' : ''}${noText}</td>
-      <td>${typeBadge(b.api_type)}</td>
+      <td>${typeBadge(b.api_type)}${schedChip(b)}</td>
       <td class="num" title="${b.max_detected ? `${b.max} slots reported by the backend` : `${b.max} = settings.max_concurrent_per_backend`}">${b.active}/${b.max}<span class="meter"><i style="width:${pct}%"></i></span></td>
       <td class="num">${fmtNum(b.processed)}</td>
       <td>${b.loaded_known ? `<b>${loaded.size}</b> <span class="dim">loaded ·</span> ` : ''}${b.models_available.length} <span class="dim">available</span></td>
@@ -5064,11 +5069,13 @@ async function backendDialog(existing) {
     form.url.value = existing.url;
     form.name.value = existing.name || '';
     form.kind.value = existing.kind === 'systemone' ? 'systemone' : '';
+    form.scheduler.value = existing.scheduler || '';
     form.redact_log.checked = !!existing.redact_log;
   }
   const fd = await ask(dlg);
   if (!fd) return;
   const body = { url: fd.get('url').trim(), name: fd.get('name').trim() || null, kind: fd.get('kind') || null };
+  body.scheduler = fd.get('scheduler') || null;
   body.redact_log = !!fd.get('redact_log');
   const token = fd.get('token');
   if (token) body.token = token;

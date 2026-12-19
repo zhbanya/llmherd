@@ -28,7 +28,7 @@ occupancy a *lease* with a lifecycle instead of holding it blindly:
 
 | state | meaning | bound |
 |---|---|---|
-| `ACTIVE` | a turn is generating | stale-run net parks it if it never produces (`stale_run_timeout_s`) |
+| `ACTIVE` | a turn is generating | the stale-run net parks it while its upstream sends no bytes (`stale_run_timeout_s`) |
 | `HELD` | the turn ended with a tool call; the slot waits for the follow-up | expected return from prediction + hard deadline from the tool timeout (`X-Tool-Timeout`, else the harness profile's `default_tool_timeout_s`) |
 | `PARKED` | the run ended; the slot stays reserved for a short grace (`park_grace_s`, per class) | a later request from the session re-leases it without queueing |
 
@@ -42,10 +42,13 @@ and never queues or stalls; `high` keeps its place through a big prefill and byp
 admission; `background` fills only free capacity and never evicts or steals. Each running
 request keeps the *decision* it started with: re-pinning mid-run takes effect next run.
 
-**Admission** gates only low/background *run starts*: KV headroom margins, a load rule on
-the time-averaged busy count, and a cap on cold prefills that are too long to start now.
-Starved too long (`boost_after_s`), a low run is treated one level up until it starts;
-`background` is never boosted. The fixed check order gives every waiting request exactly one
+**Admission** gates only low/background *run starts*: a KV headroom margin (room measured
+from `/cache`: pool positions minus used), a load rule on the time-averaged busy count
+(`low`: B ≤ H, short and long load < S/2; `background`: no `normal`-or-higher turn ACTIVE,
+B ≤ H, both load averages < S/4; `H = floor(S/2)`), and a cap on cold prefills that are too
+long to start now. Starved long (`low_boost_after_s` since the session's last run start), a
+low run is treated one level up until it starts; `background` is never boosted. The fixed
+check order gives every waiting request exactly one
 **stall reason**, shown as a badge with numbers in Activity ("Normal work running — busy 4
 of 4"), and in `X-Queue-Stall` when the harness answers `429`.
 

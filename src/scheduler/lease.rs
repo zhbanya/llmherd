@@ -172,7 +172,10 @@ pub fn note_produced(engine: &mut Engine, session: &str) {
 /// stream whose client or upstream died without the disconnect path firing —
 /// a `top` one would throttle the engine forever. Park it (resident KV kept).
 /// A turn that produced output, or one still inside the window, is untouched:
-/// while ACTIVE leases are healthy this never fires.
+/// while ACTIVE leases are healthy this never fires. The bound covers a turn
+/// that never answered at all: the first upstream byte stands it down for
+/// good — a stream that goes silent mid-response is the stream read's timeout,
+/// not this net's case (spec "Stale run bound covers silence only").
 pub fn expire_stale_runs(engine: &mut Engine, now: Instant) -> Vec<usize> {
     let bound = engine.settings.stale_run_timeout_s;
     let stale: Vec<usize> = engine
@@ -296,19 +299,22 @@ pub enum StealBlock {
 }
 
 /// The steal factor `k` for `requester` taking a hold of `victim`, `None` when
-/// the pair may never steal. k = 0 for a higher class over `low`/`background`,
-/// `k_high` for `high` over `normal`, `k_same` within a class (and any other
-/// permitted edge). `top` takes HELD leases through `top.rs` instead.
+/// the pair may never steal. `k_same` within a class (so a `low` request
+/// stealing a `low` hold pays the same `k_same` as any same-class edge),
+/// `k_high` for `high` over `normal`, and k = 0 only for a strictly higher
+/// class taking a `low`/`background` hold. The same-class arm runs first: k = 0
+/// is the higher-class discount, never a same-class one. `top` takes HELD
+/// leases through `top.rs` instead.
 pub fn steal_k(settings: &SchedulerSettings, requester: Class, victim: Class) -> Option<u64> {
     if requester == Class::Background || victim == Class::Top || victim.level() > requester.level()
     {
         return None;
     }
-    if victim == Class::Low || victim == Class::Background {
-        return Some(0);
-    }
     if requester == victim {
         return Some(settings.k_same as u64);
+    }
+    if victim == Class::Low || victim == Class::Background {
+        return Some(0);
     }
     if requester == Class::High && victim == Class::Normal {
         return Some(settings.k_high as u64);
@@ -681,7 +687,13 @@ pub fn find_slot(
             .hard_deadline
             .map(|d| d <= now)
             .unwrap_or(true);
-        if past_grace || class.level() < r_class.level() {
+        // Within grace only a strictly lower LEVEL may take the park: the
+        // stored run decisions compare, not the class field (task 2.5).
+        let victim_level = s
+            .session
+            .as_deref()
+            .map_or_else(|| (class.level() as i32) * 100, |id| engine.decision_level(id));
+        if past_grace || victim_level < engine.decision_level(requester) {
             parked.push((class, s.state_since.unwrap_or(now), s.index));
         }
     }
@@ -995,6 +1007,32 @@ mod tests {
     }
 
     #[test]
+    fn long_nonstream_keeps_lease() {
+        // Spec "Stale run bound covers silence only": the bound fires while
+        // NO upstream bytes have arrived. A non-streaming turn whose head
+        // arrived (the dispatcher marks `note_run_live` on it) keeps its
+        // lease through any generation time — it is producing, not silent.
+        // Only the never-answered stream parks at `stale_run_timeout_s`.
+        let t = t0();
+        let mut engine = eng(2);
+        let bound = engine.settings.stale_run_timeout_s;
+        add(&mut engine, "slow", Class::Normal, 900);
+        add(&mut engine, "dead", Class::Normal, 900);
+        dispatch_turn(&mut engine, 0, "slow", t);
+        dispatch_turn(&mut engine, 1, "dead", t);
+        // The response head of `slow` arrived: bytes are flowing upstream.
+        note_produced(&mut engine, "slow");
+        // Long past the bound: the answering turn holds; the silent one parks.
+        let stale = expire_stale_runs(&mut engine, t + Duration::from_secs(bound * 20));
+        assert_eq!(stale, vec![1], "only the silent stream is stale");
+        assert_eq!(
+            engine.slots[0].state,
+            LeaseState::Active,
+            "a long non-streaming turn is not stale"
+        );
+    }
+
+    #[test]
     fn boundary() {
         let t = t0();
         let mut engine = eng(1);
@@ -1151,15 +1189,17 @@ mod tests {
     }
 
     #[test]
-    fn steal() {
+    fn steal_k_table() {
         let s = SchedulerSettings::default();
-        // k table.
+        // k table: same class pays k_same (low→low included); k = 0 only for a
+        // strictly higher class taking a low/background hold.
         assert_eq!(steal_k(&s, Class::Normal, Class::Low), Some(0));
         assert_eq!(steal_k(&s, Class::Normal, Class::Background), Some(0));
         assert_eq!(steal_k(&s, Class::High, Class::Low), Some(0));
         assert_eq!(steal_k(&s, Class::High, Class::Normal), Some(2));
         assert_eq!(steal_k(&s, Class::Normal, Class::Normal), Some(5));
         assert_eq!(steal_k(&s, Class::High, Class::High), Some(5));
+        assert_eq!(steal_k(&s, Class::Low, Class::Low), Some(5));
         assert_eq!(steal_k(&s, Class::Low, Class::Background), Some(0));
         assert_eq!(steal_k(&s, Class::Low, Class::Normal), None);
         assert_eq!(steal_k(&s, Class::Normal, Class::High), None);
@@ -1167,7 +1207,10 @@ mod tests {
         assert_eq!(steal_k(&s, Class::High, Class::Top), None);
         assert_eq!(steal_k(&s, Class::Top, Class::Top), None);
         assert_eq!(steal_k(&s, Class::Top, Class::Normal), Some(5));
+    }
 
+    #[test]
+    fn steal() {
         let t = t0();
         // The spec scenario: expected back in 60 s, 60k context, same class.
         let mut engine = eng(1);

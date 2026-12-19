@@ -2,7 +2,7 @@
 //! 2026; design D1). One scheduler per engine: slots leased to a session for a
 //! whole run, handed back only when the gain beats the re-prefill cost.
 //!
-//! Module tree (slices land here one at a time; only `config` exists today):
+//! Module tree:
 //!
 //! * [`config`] — scheduler settings parse (the plan's settings table) and
 //!   `scheduler` mode resolution (`auto`/`lease`/`fair`, design D2).

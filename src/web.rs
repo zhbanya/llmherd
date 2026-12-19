@@ -536,6 +536,9 @@ struct BackendView {
     disabled: bool,
     online: bool,
     api_type: &'static str,
+    /// The scheduler the backend resolves to now (`lease` / `fair`) — the
+    /// same name the overview payload and the pill's CSS class use.
+    scheduler: &'static str,
     active: usize,
     max: u32,
     /// `max` is the slot count the backend reports (else the configured cap).
@@ -615,6 +618,10 @@ async fn get_state(State(state): State<Arc<AppState>>) -> Json<StateView> {
             disabled: b.disabled,
             online: b.is_online,
             api_type: b.api_type.display(),
+            scheduler: state
+                .scheduler
+                .kind_of(b.scheduler_mode, b.detected_slots)
+                .name(),
             active: b.active_requests,
             max: state.backend_capacity(b).0,
             max_detected: state.backend_capacity(b).1,
@@ -4185,6 +4192,70 @@ mod tests {
             .await.unwrap().json().await.unwrap();
         let row = view["backends"].as_array().unwrap().iter().find(|b| b["url"] == "http://10.0.0.9:8000").unwrap().clone();
         assert_eq!((row["removed"].clone(), row["disabled"].clone()), (json!(true), json!(true)));
+    }
+
+    #[tokio::test]
+    async fn backend_editor_selects_the_scheduler_mode() {
+        let state = test_state();
+        state.config.lock_or_recover().fallback_backends = vec![crate::config::Backend {
+            url: "http://127.0.0.1:9".into(),
+            name: None,
+            disabled: false,
+            token: None,
+            kind: None,
+            redact_log: false,
+            scheduler: None,
+        }];
+        let base = serve(state.clone()).await;
+        let c = http();
+        let call = |m: reqwest::Method, path: &str, body: serde_json::Value| api(&c, m, &base, path).json(&body).send();
+        let post = reqwest::Method::POST;
+        let put = reqwest::Method::PUT;
+        let saved_mode = |url: &str| {
+            state.config.lock_or_recover().file.backends.iter()
+                .find(|b| b.url == url).map(|b| b.scheduler)
+        };
+
+        // Add with a pin: saved, echoed for the editor, and carried into the
+        // running list, where the next probe resolves it.
+        let view: serde_json::Value = call(post.clone(), "settings/backends",
+            json!({"url": "http://10.0.0.9:8000", "scheduler": "lease"})).await.unwrap().json().await.unwrap();
+        let row = view["backends"].as_array().unwrap().iter()
+            .find(|b| b["url"] == "http://10.0.0.9:8000").unwrap().clone();
+        assert_eq!(row["scheduler"], json!("lease"));
+        assert_eq!(saved_mode("http://10.0.0.9:8000"), Some(Some(crate::config::SchedulerMode::Lease)));
+        assert_eq!(state.backends.lock_or_recover().iter()
+            .find(|b| b.url == "http://10.0.0.9:8000").unwrap().scheduler_mode,
+            Some(crate::config::SchedulerMode::Lease));
+        // The Backends page reads the pill from /state: the row resolves to lease.
+        // (With the registry off every backend is fair — the pill tells the truth.)
+        state.scheduler.set_enabled(true);
+        let st: serde_json::Value = api(&c, reqwest::Method::GET, &base, "state")
+            .send().await.unwrap().json().await.unwrap();
+        let row = st["backends"].as_array().unwrap().iter()
+            .find(|b| b["url"] == "http://10.0.0.9:8000").unwrap().clone();
+        assert_eq!(row["scheduler"], json!("lease"));
+
+        // Edit: switch the pin to fair.
+        call(put.clone(), "settings/backends",
+            json!({"url": "http://10.0.0.9:8000", "scheduler": "fair"})).await.unwrap();
+        assert_eq!(saved_mode("http://10.0.0.9:8000"), Some(Some(crate::config::SchedulerMode::Fair)));
+
+        // `null`: back to auto — saved empty, the probe decides again.
+        call(put.clone(), "settings/backends",
+            json!({"url": "http://10.0.0.9:8000", "scheduler": null})).await.unwrap();
+        assert_eq!(saved_mode("http://10.0.0.9:8000"), Some(None));
+
+        // Unknown value: refused, the stored pin stands.
+        let res = call(put, "settings/backends",
+            json!({"url": "http://10.0.0.9:8000", "scheduler": "bogus"})).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(saved_mode("http://10.0.0.9:8000"), Some(None));
+        // The same refusal guards the add path: nothing is stored.
+        let res = call(post, "settings/backends",
+            json!({"url": "http://10.0.0.11:8000", "scheduler": "bogus"})).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(saved_mode("http://10.0.0.11:8000"), None);
     }
 
     #[tokio::test]

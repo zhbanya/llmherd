@@ -6,7 +6,7 @@ Who runs next: caller identity and per-client queues, fair-share dispatch, prior
 
 ## Where it lives
 
-`src/dispatcher.rs` (priority ladder, `resolve_priority`, fair-share dispatch loop), `src/scheduler/policy.rs` (pluggable priority policy), `src/web.rs` (operator pin endpoint), `src/web/overview.rs` (status counters), `src/web/` front-end.
+`src/dispatcher.rs` (tenant identity into the grant seam), `src/scheduler/registry.rs` and `src/scheduler/pass.rs` (the lease-seconds ledger and the pool-level structure it ranks in).
 
 ## Requirements
 
@@ -226,9 +226,14 @@ One policy function SHALL decide each run's priority at run start and store the 
 
 ### Requirement: Fairness among lease-mode tenants
 
-In lease-mode engines, requests of equal cost SHALL be ranked by a decayed sum of lease-seconds per (tenant, fairness group) divided by `fairness_weight`: ACTIVE and HELD time both count, with half-life `fair_half_life_s` (1800 s), kept per engine pool, new tenants starting at zero; a boosted run charges the group of its unboosted decision. Fairness SHALL only order queued requests — it never triggers a preemption, a steal or an eviction.
+In lease-mode engines, equal-cost requests SHALL rank by a decayed lease-seconds sum per (tenant, fairness group) divided by `fairness_weight` (ACTIVE and HELD time count, half-life `fair_half_life_s`, new tenants start at zero). The tenant key is the authenticated tenant that sent the request, never the session id. The ledger lives at pool level — one ledger per engine pool — taking the engine's lock before the pool's. Fairness only orders queued requests; it never preempts, steals or evicts.
 
 #### Scenario: Held time spends the tenant's share
 
 - **WHEN** a tenant holds three slots through long tool waits
 - **THEN** its queued requests rank behind a tenant with less recent lease-time in the same class
+
+#### Scenario: One tenant's sessions are one share
+
+- **WHEN** one tenant queues requests from ten sessions while a second tenant sends one request
+- **THEN** the ten sessions draw on the tenant's single ledger entry, and the second tenant ranks ahead on total lease-seconds

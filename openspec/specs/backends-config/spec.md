@@ -71,7 +71,7 @@ Invalid setting values SHALL be rejected at parse time rather than misbehaving a
 
 ### Requirement: Per-backend scheduler mode
 
-Each backend entry MAY set `scheduler: auto | lease | fair` (default `auto`). `auto` SHALL resolve to `lease` when the backend's slot probe reports slots (llama.cpp `/props total_slots` or halogen `/health slots`) and to `fair` otherwise; `lease` and `fair` force the mode regardless of probes. A `fair` backend's scheduling SHALL be exactly today's behavior.
+Each backend entry MAY set `scheduler: auto | lease | fair` (default `auto`). `auto` SHALL resolve to `lease` when the slot probe reports slots and to `fair` otherwise; `lease` and `fair` force the mode. A `fair` backend's scheduling SHALL be exactly today's behavior. The scheduler SHALL run with the recorded default settings without a `scheduler:` settings block, and a config reload SHALL push new settings and per-backend modes into engines already running.
 
 #### Scenario: Halogen engine schedules by lease without config
 
@@ -82,6 +82,11 @@ Each backend entry MAY set `scheduler: auto | lease | fair` (default `auto`). `a
 
 - **WHEN** a plain Ollama backend reports no slots and sets no `scheduler`
 - **THEN** its requests queue under the existing fair-share rules unchanged
+
+#### Scenario: Reload reaches live engines
+
+- **WHEN** the operator edits `park_grace_s` or a backend's `scheduler:` pin and reloads the config
+- **THEN** the running lease engines use the new values on their next pass, and a backend that gained slots switches mode without a restart
 
 ### Requirement: Scheduler settings with documented defaults
 

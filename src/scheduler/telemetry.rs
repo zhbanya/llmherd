@@ -227,6 +227,11 @@ impl EngineRates {
         self.prefill.rate()
     }
 
+    /// Whether `prefill_rate()` comes from measurements.
+    pub fn prefill_measured(&self) -> bool {
+        self.prefill.measured()
+    }
+
     /// Engine total tokens/s at `n` active decode streams: the measured
     /// average once observed, else the table value.
     pub fn decode_rate(&self, streams: usize) -> f64 {
@@ -892,6 +897,23 @@ mod tests {
 
     fn settings() -> SchedulerSettings {
         SchedulerSettings::default()
+    }
+
+    #[test]
+    fn completion_observed_moves_prefill_rate() {
+        // Task 2.1: a completion's timing pair feeds the meter directly —
+        // 50k tokens over 25 s pulls the rate off the seed toward 2000/s,
+        // and the meter now answers as measured.
+        let mut rates = EngineRates::new();
+        assert!(!rates.prefill_measured());
+        assert_eq!(rates.prefill_rate(), SEED_PREFILL_TOK_S);
+        rates.observe_prefill(50_000.0, 25.0);
+        assert!(rates.prefill_measured());
+        let r = rates.prefill_rate();
+        assert!(r > SEED_PREFILL_TOK_S && r < 2000.0, "moved toward 2000: {r}");
+        // Decode meters learn per stream count: one stream, 500 tok in 2.5 s.
+        rates.observe_decode(1, 500.0, 2.5);
+        assert!(rates.decode_measured(1), "the decode meter turned measured");
     }
 
     /// The body a halogen engine answers `/cache` with, including the two

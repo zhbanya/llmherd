@@ -269,9 +269,12 @@ tr.selected > td { background: var(--accent-soft); }
    the tooltip. The evicted marker reads as a loss, so it wears the alarm pair. */
 .badge.stall { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
 .badge.evicted { background: var(--bad-soft); color: var(--bad); border-color: transparent; }
-/* The scheduler-mode chip on a backend's header: quiet by design — it says how
-   the engine is served, not that anything is wrong. */
-.badge.sched.fair { opacity: .75; }
+/* The scheduler-mode pill on a backend row — Activity and Backends share it.
+   Lease (slot leases, holds, preemption) wears the violet pair; fair (the
+   classic fair-share rules) the slate pair. Colour is the only difference —
+   the word names the mode, so no one reads colour alone. */
+.badge.sched.lease { background: var(--vip-soft); color: var(--vip); border-color: transparent; }
+.badge.sched.fair { background: var(--compact-soft); color: var(--compact); border-color: transparent; }
 /* The lease board under a lease-mode backend row: slot chips and the waste
    line. It borrows the badge vocabulary for the states, so nothing new to learn. */
 .lease-board > td { padding: 8px 10px 10px; }

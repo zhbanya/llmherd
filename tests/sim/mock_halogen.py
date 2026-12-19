@@ -583,13 +583,16 @@ class Proxy:
 
     def chat(self, session, model, priority=None, key=None, timeout=120,
              prompt=None, mock=None, tool_timeout=None, max_queue_s=None,
-             stream=False, extra=None):
+             stream=False, extra=None, tail=None):
         """One chat turn. `key` authenticates the tenant (what makes a priority
-        claim count at all); `mock` carries X-Mock-* knobs for the mock."""
+        claim count at all); `mock` carries X-Mock-* knobs for the mock.
+        `tail` appends messages AFTER the user turn — a tool-result message
+        goes there, since the last message of a tool-result request is the
+        tool result (what the proxy's run-start cross-check reads)."""
         body = json.dumps({
             "model": model,
             "stream": stream,
-            "messages": (extra or []) + [{"role": "user", "content": prompt or f"turn for {session}"}],
+            "messages": (extra or []) + [{"role": "user", "content": prompt or f"turn for {session}"}] + (tail or []),
         })
         hdrs = {"X-Session-Id": session}
         if priority:
