@@ -8,13 +8,13 @@ Class names in this capability name the policy decision fields, never a bare lab
 
 ## Where it lives
 
-`src/scheduler/` (new module: engine and lease state, ranking, finding, policy application, prediction, prefill gate) driven from the dispatch loop in `src/dispatcher.rs`; turn-boundary events arrive from the response stream handling there.
+`src/scheduler/` (engine and lease state, ranking, finding, policy application, prediction, prefill gate) driven from the dispatch loop in `src/dispatcher.rs`; turn-boundary events arrive from the response stream handling there. Fair-mode backends stay under `queue-scheduling`; the `queue-scheduling` mechanisms never gate a lease-mode engine (see "Lease mode replaces fair eligibility").
 
 ## Requirements
 
 ### Requirement: Slot lease state machine
 
-Every slot of a lease-scheduled engine SHALL hold one lease in one of four states: `FREE` (no lease; resident KV may be warm), `ACTIVE` (the holder's turn is generating), `HELD` (holder in a tool wait, carrying `expected_return_at` and a hard deadline, from `default_tool_timeout_s` when no timeout is known), or `PARKED` (run ended or deadline passed; protected for `park_grace_s[class]`). Normal transitions keep the holder's KV warm; steal, preemption, eviction and disconnect end the lease.
+Every slot of a lease engine SHALL hold one lease in one of four states: `FREE` (resident KV may be warm), `ACTIVE` (holder generating), `HELD` (tool wait, carrying `expected_return_at` and a hard deadline), or `PARKED` (run ended or deadline passed; protected for `park_grace_s[class]`). A turn ends in a tool wait when its response carries a non-empty `tool_calls` list; `finish_reason` is the fallback. Normal transitions keep the KV warm; steal, preemption, eviction and disconnect end the lease.
 
 #### Scenario: Tool wait keeps the lease
 
@@ -30,6 +30,16 @@ Every slot of a lease-scheduled engine SHALL hold one lease in one of four state
 
 - **WHEN** the harness of a leased session disconnects
 - **THEN** the lease becomes `FREE`; `resident_session` stays set until another session leases the slot or the warm estimate marks it cold
+
+#### Scenario: Tool calls decide over the finish reason
+
+- **WHEN** a response carries `finish_reason: "stop"` with a non-empty `tool_calls` list
+- **THEN** the turn ends in a tool wait and the lease `HELD`s
+
+#### Scenario: The finish reason is the fallback
+
+- **WHEN** a response's tool-call list cannot be read at all and its `finish_reason` is `"tool_calls"`
+- **THEN** the lease `HELD`s on the finish reason alone — the fallback only, never over a readable non-empty list
 
 ### Requirement: Parked holder takes back its own lease
 
@@ -47,21 +57,31 @@ A session whose lease is `PARKED` and not yet taken SHALL be treated as a lease 
 
 ### Requirement: Session states
 
-Each session SHALL be tracked in one of four states: `ACTIVE` (a turn is in flight on the engine), `TOOL_WAIT` (the last response had tool calls; the next turn returns with results), `IDLE` (the last turn had none; the run ended), `QUEUED` (a request arrived and waits at the proxy). Run-start detection SHALL use `IDLE`.
+Each session SHALL be tracked in one of four states: `ACTIVE` (a turn is in flight on the engine), `TOOL_WAIT` (the last response had tool calls; the next turn returns with results), `IDLE` (the last turn had none; the run ended), `QUEUED` (a request arrived and waits at the proxy). Run-start detection SHALL use `IDLE`. When the last `messages` element of the request body disagrees with the session state, the body SHALL be authoritative and the mismatch logged.
 
 #### Scenario: Idle means the next prompt starts a run
 
 - **WHEN** a session in `IDLE` sends a request
 - **THEN** it is a run start, whatever lease state its slot holds
 
+#### Scenario: The body's last message decides the cross-check
+
+- **WHEN** a proxy-restarted scheduler asks a request whose earlier turns include a tool result older than the last message, or a tool result longer than 4 KB
+- **THEN** run-start detection reads the role of the last element of `messages`, not any earlier tool role
+
 ### Requirement: Event-driven scheduling pass
 
-After every event that touches an engine (request, response, streaming progress, disconnect) the scheduler SHALL run one pass on it, and a timer SHALL fire at the nearest deadline or grace expiry so time-based transitions happen without traffic. Each pass updates load signals, expires leases, applies top handling, marks evictions, dispatches lease holders' turns, ranks and dispatches the rest, then runs every give-up path — `429` answers and error events per the harness give-up rules.
+After every engine event (request, response, streaming progress, disconnect) the scheduler SHALL run one pass, and a timer SHALL fire at the nearest deadline or grace expiry. Each pass updates load signals, expires leases, applies top handling, marks evictions, dispatches lease holders, ranks and dispatches the queue, then runs the give-up paths. Pass decisions SHALL use measured rates, real KV and warmth inputs, and each run's stored policy decision — never seed or zero placeholders.
 
 #### Scenario: Expiry without traffic
 
 - **WHEN** a `HELD` lease's deadline passes while no request arrives
 - **THEN** the park timer fires, the lease becomes `PARKED`, and a queued request may take the slot
+
+#### Scenario: Completion feeds the rates
+
+- **WHEN** a completion reports prompt tokens, prompt seconds and generated tokens
+- **THEN** the engine's measured prefill and decode rates move from those numbers, and the steal test and the prefill gate price stalls at the measured rate
 
 ### Requirement: Queue ranking
 
@@ -98,7 +118,7 @@ A queued request needing a slot SHALL take the first acceptable candidate: a `FR
 
 ### Requirement: Steal test bounds lease taking
 
-A request SHALL take a `HELD` lease of session v (never `top`, class ≤ requester) only when `T_rem(v) ≥ k · T_stall(ctx_v) + T_min_steal`, with k = 0 for a higher class taking a `low` or `background` hold, k = `k_high` (2) for `high` against `normal`, and k = `k_same` (5) within a class. `background` SHALL never take a `HELD` lease. `T_stall(P) = P / measured prefill rate`.
+A request SHALL take a `HELD` lease of session v (never `top`, class ≤ requester) only when `T_rem(v) ≥ k · T_stall(ctx_v) + T_min_steal`, with k = `k_same` (5) within a class — including `low` taking a `low` hold, k = 0 only for a strictly higher class taking a `low` or `background` hold, and k = `k_high` (2) for `high` against `normal`. `background` SHALL never take a `HELD` lease. `T_stall(P) = P / measured prefill rate`.
 
 #### Scenario: Short wait is not stealable
 
@@ -109,6 +129,11 @@ A request SHALL take a `HELD` lease of session v (never `top`, class ≤ request
 
 - **WHEN** a background request waits and a background peer's HELD lease looks long enough
 - **THEN** the lease is not stolen and the request stays queued
+
+#### Scenario: Same class pays the same factor
+
+- **WHEN** a `low` request waits and another `low` session holds a lease
+- **THEN** the steal test runs at k = `k_same`, not k = 0, so a short wait is not stolen
 
 ### Requirement: Borrowed leases return the slot
 
@@ -163,12 +188,17 @@ While any `top` turn is `ACTIVE` on the engine, every lower-level session's next
 
 ### Requirement: Low and background admission
 
-`low` and `background` runs SHALL start or resume only while their admission holds, checked at every run start: `low` — B ≤ H, L_short < S/2, L_long(τ) < S/2; `background` — no `normal`-or-higher turn ACTIVE, B ≤ H and both averages < S/4. Cold adds a stall bound: `background_prefill_max_stall_s` for `background`; for `low`, `low_prefill_max_stall_s` unless no `normal`-or-higher turn is ACTIVE, which waives it. Throttled means no new run and no resumption; current-run turns continue.
+`low` and `background` runs SHALL start or resume only while their admission holds, checked at every run start: `low` — B ≤ H, L_short < S/2, L_long(τ) < S/2; `background` — no `normal`-or-higher turn ACTIVE, B ≤ H and both averages < S/4; `H = floor(S/2)`. Cold adds the class stall bound (`background_prefill_max_stall_s`; for `low`, `low_prefill_max_stall_s` unless no `normal`-or-higher turn is ACTIVE). Throttled means no new run and no resumption; current-run turns continue.
 
 #### Scenario: Load signals
 
 - **WHEN** an admission check runs
 - **THEN** B counts ACTIVE and HELD leases; L_short is a 60 s EWMA of B; L_long is a bank of 5–60 min EWMAs; τ is the smallest bank value ≥ clamp(2 × typical run duration, class range) — typical duration an EWMA of the session's past runs, `default_run_s` when unknown (low 5–30 min, background 10–60 min); a `low` contender counts in B and L and so can throttle background at the run boundary
+
+#### Scenario: H is half the slots
+
+- **WHEN** a 4-slot engine admits `low` runs
+- **THEN** H = 2, and background compute-contention eviction looks for B_act > 2
 
 #### Scenario: τ follows the typical run
 
@@ -192,7 +222,7 @@ While any `top` turn is `ACTIVE` on the engine, every lower-level session's next
 
 ### Requirement: KV headroom margin
 
-A `low` or `background` run SHALL be admitted only when its new reservation (cold: context plus max_tokens; warm: expected growth) fits the engine's KV headroom minus a per-class margin `kv_margin[c] = max(floor, (1 + slack) × Σ expected growth of warm normal-or-higher sessions)`; otherwise only if every conversation the LRU model would forget is permitted: `low` may forget only `low` or `background` conversations, `background` only `background`. Fallback mode skips the KV rule.
+A `low` or `background` run SHALL be admitted only when its new reservation (cold: context plus max_tokens; warm: expected growth) fits the engine's KV headroom minus the class margin `max(floor, (1 + slack) × Σ expected growth of warm normal-or-higher sessions)`, or every conversation the LRU model would forget is permitted. Headroom is measured from `/cache` as positions − used; the `kv_cache_usage` gauge is not an admission bound. Fallback mode skips the KV rule.
 
 #### Scenario: Margin protects warm normal growth
 
@@ -204,9 +234,14 @@ A `low` or `background` run SHALL be admitted only when its new reservation (col
 - **WHEN** a low run fits only if a warm background conversation is forgotten
 - **THEN** the run is admitted; if the model would forget a warm normal conversation instead, it waits
 
+#### Scenario: Warm reservations do not lock the gate
+
+- **WHEN** warm conversations hold most of the KV so `kv_cache_usage` reads high, and `/cache` still shows free positions
+- **THEN** `low` and `background` admissions are judged on those free positions, not on the gauge
+
 ### Requirement: Eviction conditions, victim and resume
 
-`low` SHALL be evicted on slot contention with a normal-or-higher request; `background` also on compute contention (a normal-or-higher turn ACTIVE and B_act > H). Conditions recheck at the evictee's turn boundary (immediately if in a tool wait); if cleared, nothing happens. One victim per contending request, lowest class first. A `low` contender never triggers `background`'s eviction. Eviction does not remove the cache: a session resumes warm while the warm estimate holds, else cold.
+`low` SHALL be evicted on slot contention with a normal-or-higher request; `background` also on compute contention (a normal-or-higher turn ACTIVE and B_act > H). Conditions recheck at the evictee's turn boundary; if cleared, nothing happens. One victim per contending request, lowest class first, at most as many as evictable. A `low` contender never triggers `background`'s eviction. Eviction keeps the cache: a session resumes warm while the warm estimate holds, else cold.
 
 #### Scenario: Exactly one victim per contender
 
@@ -217,6 +252,26 @@ A `low` or `background` run SHALL be admitted only when its new reservation (col
 
 - **WHEN** eviction conditions are checked
 - **THEN** slot contention is a queued request finding no `FREE` slot and no `PARKED` lease it may take while some slot is leased to a session of lower level
+
+#### Scenario: Victims include background under traffic
+
+- **WHEN** a fourth normal request contends with three normal and one background lease on 4 slots
+- **THEN** the background session is the first victim at its turn boundary
+
+#### Scenario: Compute contention evicts background
+
+- **WHEN** normal-or-higher turns are ACTIVE and B_act exceeds H while a background lease holds a slot
+- **THEN** the background session is marked for eviction at its turn boundary
+
+#### Scenario: A queued lease holder is not a contender
+
+- **WHEN** a normal request waits behind top throttling while still holding its lease
+- **THEN** it triggers no eviction
+
+#### Scenario: Fewer victims than contenders still evicts what it can
+
+- **WHEN** three normal contenders need victims and only one evictable low session holds a lease
+- **THEN** that one session is evicted and the eviction is not cancelled for want of three victims
 
 #### Scenario: Victim order
 
@@ -258,12 +313,17 @@ Dispatches whose uncached prompt exceeds `prefill_small_tokens` SHALL pass a per
 
 ### Requirement: Low boost when starved
 
-A `low` session SHALL be boosted to `normal` for exactly one run when its last run started more than `low_boost_after_s` (4 h) ago and a run-start request is queued. The boost is decided at run start, stored on the run, dropped at run end, and resets the clock. A boosted run is still preempted by `top` and ignores `X-Max-Queue-Seconds`. `background` is never boosted. Tenant usage is charged to the group of the unboosted decision.
+A `low` session SHALL be boosted to `normal` for exactly one run when its last run started more than `low_boost_after_s` (4 h) ago and a run-start request is queued; the clock measures since the last run start, never since queue arrival. The boost is decided at run start, stored on the run, dropped at run end, and resets the clock. A boosted run is still preempted by `top` and ignores `X-Max-Queue-Seconds`. `background` is never boosted. Tenant usage charges the group of the unboosted decision.
 
 #### Scenario: Starved low gets one normal run
 
 - **WHEN** a low session whose last run began 5 h ago queues a new run
 - **THEN** that run ranks and is protected as `normal`, and the next boost needs another full period
+
+#### Scenario: Queue time alone never boosts
+
+- **WHEN** a `low` run start waits two hours in the queue behind normal traffic and the session ran an hour ago
+- **THEN** it stays `low` and keeps its `X-Max-Queue-Seconds` behavior
 
 ### Requirement: Stall reasons on queued requests
 
@@ -292,3 +352,59 @@ No scheduler action SHALL interrupt a turn mid-generation: eviction, preemption,
 
 - **WHEN** a lower session is marked for eviction while its turn is generating
 - **THEN** the generation completes and only then is the lease released
+
+### Requirement: Lease mode replaces fair eligibility
+
+A lease-mode backend SHALL be gated by the lease scheduler alone. Fair-mode eligibility mechanisms — per-backend capacity against detected slots, warm-session slot holds, the fair low-priority gate, cache-aware hold-back and large-first-prompt ordering — SHALL not decide a lease engine's eligibility, and a request waiting for a lease SHALL not occupy fair capacity on any backend. A hard engine pin (design D6) SHALL route the turn to its engine regardless of that engine's fair capacity.
+
+#### Scenario: A HELD holder's return is not head-of-line blocked
+
+- **WHEN** every slot of a lease engine is HELD and other sessions' turns queue behind those holds
+- **THEN** a holder's tool-result turn reaches its lease as soon as it arrives, without waiting for the lease to park or be stolen
+
+#### Scenario: Leased queueing costs no fair capacity
+
+- **WHEN** ten turns wait for leases on one lease engine while a fair backend idles
+- **THEN** the fair backend's capacity and queue are untouched, and no fair mechanism reports the waiting turns as busy work
+
+#### Scenario: Pinned session returns cold-blocked or not at all
+
+- **WHEN** a session's pinned engine is full and another engine is idle
+- **THEN** the turn waits at the proxy for its pinned engine and never routes to the other engine
+
+### Requirement: Top waiting bound
+
+While a `top` request waits without a slot, the engine SHALL hold lower-class turns for `throttle_top_for_ms`, renewed each pass while the top request still waits. A `top` request that has waited `top_run_bound_s` SHALL be answered `429`. These two values bound top's own wait; they do not change how `top` takes an ACTIVE slot.
+
+#### Scenario: Lower turns resume when the top wait ends
+
+- **WHEN** a top request's throttle hold is renewed while it waits, then top is dispatched
+- **THEN** lower-class turns resume on the next pass
+
+#### Scenario: A top run that waits too long is refused
+
+- **WHEN** a top request waits `top_run_bound_s` without a slot
+- **THEN** it is answered `429` and leaves the queue
+
+### Requirement: Bounded yielding queue
+
+At most `queue_max` yielding (`low`/`background`) run starts SHALL wait in a lease engine's queue while admission denies them; a further yielding run start SHALL be answered `429` under the give-up rules instead of queueing without bound.
+
+#### Scenario: Queue overflow answers immediately
+
+- **WHEN** `queue_max` yielding run starts already wait on an overloaded engine and one more arrives
+- **THEN** the new request is answered `429` with `Retry-After` and never joins the queue
+
+### Requirement: Stale run bound covers silence only
+
+A granted ACTIVE lease whose turn has received no bytes from upstream for `stale_run_timeout_s` SHALL be parked as a stale run. Once upstream bytes of the response have begun arriving, the bound SHALL stand down — a non-streaming generation longer than the bound keeps its slot.
+
+#### Scenario: Long non-streaming generation keeps its slot
+
+- **WHEN** a granted turn's upstream connection is open and has produced bytes but not yet completed a turn longer than `stale_run_timeout_s`
+- **THEN** the lease stays ACTIVE and no other request receives its slot mid-turn
+
+#### Scenario: Silent upstream parks the run
+
+- **WHEN** a granted turn's upstream sends nothing for `stale_run_timeout_s`
+- **THEN** the lease parks and the queued work can take the slot

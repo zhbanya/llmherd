@@ -99,7 +99,7 @@ The proxy SHALL accept Olla-style paths (`/olla/openai/v1/...`, `/olla/proxy/api
 
 ### Requirement: Harness queue-control headers
 
-A request MAY send `X-Tool-Timeout: <seconds>` — the longest timeout the harness will apply to any tool call answering this request's response, valid range 1–86,400 s — and `X-Max-Queue-Seconds: <seconds>`, bounding the wait of a `low`/`background` run start only; the proxy SHALL ignore it for other classes. A missing, malformed or out-of-range `X-Tool-Timeout` falls back to `default_tool_timeout_s`; other junk is ignored as if absent.
+A request MAY send `X-Tool-Timeout: <seconds>` (valid 1–86,400 s) — the longest timeout the harness applies to a tool answering this response — and `X-Max-Queue-Seconds: <seconds>`, bounding a `low`/`background` run start's wait only. A missing, malformed or out-of-range `X-Tool-Timeout` falls back to `default_tool_timeout_s`; other junk is ignored. On lease-mode backends `X-No-Kv-Guard` and `X-Fairness-Group` SHALL apply only to authenticated tenants.
 
 #### Scenario: Tool timeout bounds the wait
 
@@ -115,6 +115,16 @@ A request MAY send `X-Tool-Timeout: <seconds>` — the longest timeout the harne
 
 - **WHEN** a `normal` request carries `X-Max-Queue-Seconds: 5`
 - **THEN** it is never skipped by that header and waits under the normal rules
+
+#### Scenario: Keyless tuning headers do nothing
+
+- **WHEN** a keyless request sends `X-No-Kv-Guard: 1` or `X-Fairness-Group: vip` to a lease-mode backend
+- **THEN** the KV rule and the fairness ledger treat the request exactly as if the headers were absent
+
+#### Scenario: Authenticated tenant may name its group
+
+- **WHEN** an authenticated tenant sends `X-Fairness-Group: agent-batch` with a `low` run start
+- **THEN** the run's lease-seconds and its queue ranking use that group inside the tenant's share
 
 ### Requirement: Queued-request hold follows harness profiles
 
