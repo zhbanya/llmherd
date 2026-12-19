@@ -536,6 +536,9 @@ struct BackendView {
     disabled: bool,
     online: bool,
     api_type: &'static str,
+    /// The scheduler the backend resolves to now (`lease` / `fair`) — the
+    /// same name the overview payload and the pill's CSS class use.
+    scheduler: &'static str,
     active: usize,
     max: u32,
     /// `max` is the slot count the backend reports (else the configured cap).
@@ -615,6 +618,10 @@ async fn get_state(State(state): State<Arc<AppState>>) -> Json<StateView> {
             disabled: b.disabled,
             online: b.is_online,
             api_type: b.api_type.display(),
+            scheduler: state
+                .scheduler
+                .kind_of(b.scheduler_mode, b.detected_slots)
+                .name(),
             active: b.active_requests,
             max: state.backend_capacity(b).0,
             max_detected: state.backend_capacity(b).1,
@@ -4220,6 +4227,14 @@ mod tests {
         assert_eq!(state.backends.lock_or_recover().iter()
             .find(|b| b.url == "http://10.0.0.9:8000").unwrap().scheduler_mode,
             Some(crate::config::SchedulerMode::Lease));
+        // The Backends page reads the pill from /state: the row resolves to lease.
+        // (With the registry off every backend is fair — the pill tells the truth.)
+        state.scheduler.set_enabled(true);
+        let st: serde_json::Value = api(&c, reqwest::Method::GET, &base, "state")
+            .send().await.unwrap().json().await.unwrap();
+        let row = st["backends"].as_array().unwrap().iter()
+            .find(|b| b["url"] == "http://10.0.0.9:8000").unwrap().clone();
+        assert_eq!(row["scheduler"], json!("lease"));
 
         // Edit: switch the pin to fair.
         call(put.clone(), "settings/backends",

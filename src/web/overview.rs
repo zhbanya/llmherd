@@ -1105,10 +1105,7 @@ fn scheduler_payload(
     use crate::scheduler::config::SchedulerKind;
     use crate::scheduler::engine::LeaseState;
     let kind = state.scheduler.kind_of(b.scheduler_mode, b.detected_slots);
-    let mode = match kind {
-        SchedulerKind::Lease => "lease",
-        SchedulerKind::Fair => "fair",
-    };
+    let mode = kind.name();
     if kind != SchedulerKind::Lease {
         return (mode, Vec::new(), Vec::new(), 0, serde_json::Value::Null);
     }

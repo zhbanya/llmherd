@@ -30,6 +30,16 @@ pub enum SchedulerKind {
     Fair,
 }
 
+impl SchedulerKind {
+    /// The stable lower-case name: payload field and CSS class in one.
+    pub const fn name(self) -> &'static str {
+        match self {
+            SchedulerKind::Lease => "lease",
+            SchedulerKind::Fair => "fair",
+        }
+    }
+}
+
 /// Decide which scheduler runs on a backend (D2). `lease` and `fair` force
 /// their mode whatever the probe found; `auto` (the default) resolves to
 /// `lease` once the slot probe reports slots (`BackendStatus::detected_slots`:
