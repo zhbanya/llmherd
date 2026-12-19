@@ -3126,14 +3126,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A blocker file in the place of the log's directory is fatal for every
+    /// uid — root included — unlike an unwritable path under `/`, which only
+    /// uid 0 cannot create; this exercises the guard `start` has for exactly
+    /// that case.
     #[tokio::test]
     async fn start_fails_on_unwritable_path() {
+        let tmp_path = tmp("blocked.jsonl");
+        let blocker = log_dir(&tmp_path).join("blocked");
+        std::fs::write(&blocker, "").unwrap();
         assert!(ConvLogger::start(
-            "/nonexistent-dir-llmherd/conv.jsonl".into(),
+            blocker.join("conv.jsonl").to_string_lossy().into_owned(),
             Retention::default(),
             Duration::from_secs(1)
         )
         .is_err());
+        let _ = std::fs::remove_dir_all(log_dir(&tmp_path));
     }
 
     /// The point of v4: a session that resends its history stores each
