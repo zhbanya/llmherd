@@ -440,6 +440,12 @@
       <option value="">Detect automatically</option>
       <option value="systemone">System One (Laya and other servers that list no models)</option>
     </select></label>
+    <label>Scheduler <select class="form-select" name="scheduler">
+      <option value="">Auto — lease on slot-reporting backends, fair-share otherwise</option>
+      <option value="lease">Lease — slot leases, holds and preemption always</option>
+      <option value="fair">Fair — classic fair-share always</option>
+    </select></label>
+    <p class="field-hint">Pins which scheduler rules this backend uses. Takes effect on the next probe, no restart needed.</p>
     <label class="check"><input type="checkbox" name="redact_log"> Redact log — do not save response text from this backend</label>
     <p class="field-hint">Log entries stay — user, model, status, size, timing — only the captured response text is
       left out. A request's own text is logged before a backend is chosen, so it is covered by the tenant/key

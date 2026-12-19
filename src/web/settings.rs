@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::{ApiError, ApiResult};
-use crate::config::{AppConfig, Backend, Settings};
+use crate::config::{AppConfig, Backend, SchedulerMode, Settings};
 use crate::config_store;
 use crate::dispatcher::AppState;
 use crate::lock::LockExt;
@@ -62,6 +62,8 @@ struct BackendCfgView {
     disabled: bool,
     /// No response text is stored for this backend (see `Backend::redact_log`).
     redact_log: bool,
+    /// The configured scheduler pin: `auto`, `lease` or `fair` (`None` = auto).
+    scheduler: Option<&'static str>,
     /// No longer configured; it stays (disabled) until the next restart.
     removed: bool,
     online: bool,
@@ -136,6 +138,7 @@ pub fn view(state: &AppState) -> SettingsView {
                 kind: b.kind.clone(),
                 disabled: b.disabled,
                 redact_log: b.redact_log,
+                scheduler: mode_name(b.scheduler),
                 removed: false,
                 online: st.is_some_and(|s| s.is_online),
                 api_type: st.map_or("???", |s| s.api_type.display()),
@@ -154,6 +157,7 @@ pub fn view(state: &AppState) -> SettingsView {
             kind: None,
             disabled: true,
             redact_log: s.redact_log,
+            scheduler: mode_name(s.scheduler_mode),
             removed: true,
             online: false,
             api_type: s.api_type.display(),
@@ -459,10 +463,38 @@ pub struct BackendInput {
     kind: Option<String>,
     #[serde(default)]
     redact_log: bool,
+    /// `auto` / `lease` / `fair`; absent means auto.
+    #[serde(default)]
+    scheduler: Option<String>,
 }
 
 fn clean(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Parse a `backends[].scheduler` value from the editor. Empty or absent
+/// means auto; anything unknown is a client error (the mode selects its own
+/// rules — the UI must not invent a fourth).
+fn parse_mode(v: Option<String>) -> Result<Option<SchedulerMode>, ApiError> {
+    match clean(v) {
+        None => Ok(None),
+        Some(s) => match s.as_str() {
+            "auto" => Ok(Some(SchedulerMode::Auto)),
+            "lease" => Ok(Some(SchedulerMode::Lease)),
+            "fair" => Ok(Some(SchedulerMode::Fair)),
+            other => Err(bad(format!(
+                "scheduler must be auto, lease or fair, not {other}"
+            ))),
+        },
+    }
+}
+
+fn mode_name(m: Option<SchedulerMode>) -> Option<&'static str> {
+    m.map(|m| match m {
+        SchedulerMode::Auto => "auto",
+        SchedulerMode::Lease => "lease",
+        SchedulerMode::Fair => "fair",
+    })
 }
 
 pub async fn add_backend(
@@ -481,7 +513,7 @@ pub async fn add_backend(
         token: clean(input.token),
         kind: clean(input.kind),
         redact_log: input.redact_log,
-        scheduler: None,
+        scheduler: parse_mode(input.scheduler)?,
     });
     cfg.backends = list;
     commit(&state, cfg)?;
@@ -502,6 +534,9 @@ pub struct BackendUpdate {
     disabled: Option<bool>,
     #[serde(default)]
     redact_log: Option<bool>,
+    /// Absent: unchanged. `null`: back to auto. A name: the new pin.
+    #[serde(default, with = "patch")]
+    scheduler: Option<Option<String>>,
 }
 
 /// Tells an absent field (`None`) from an explicit `null` (`Some(None)`).
@@ -538,6 +573,9 @@ pub async fn update_backend(
     }
     if let Some(v) = u.redact_log {
         b.redact_log = v;
+    }
+    if let Some(v) = u.scheduler {
+        b.scheduler = parse_mode(v)?;
     }
     cfg.backends = list;
     commit(&state, cfg)?;

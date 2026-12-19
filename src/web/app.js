@@ -5064,11 +5064,13 @@ async function backendDialog(existing) {
     form.url.value = existing.url;
     form.name.value = existing.name || '';
     form.kind.value = existing.kind === 'systemone' ? 'systemone' : '';
+    form.scheduler.value = existing.scheduler || '';
     form.redact_log.checked = !!existing.redact_log;
   }
   const fd = await ask(dlg);
   if (!fd) return;
   const body = { url: fd.get('url').trim(), name: fd.get('name').trim() || null, kind: fd.get('kind') || null };
+  body.scheduler = fd.get('scheduler') || null;
   body.redact_log = !!fd.get('redact_log');
   const token = fd.get('token');
   if (token) body.token = token;
