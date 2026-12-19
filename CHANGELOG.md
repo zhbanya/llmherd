@@ -8,6 +8,11 @@ Entries before the rename keep the names that were current at the time.
 
 ### Added
 
+- **The scheduler mode is now a choice in the UI.** A backend's add/edit
+  dialog carries a **Scheduler** pick (**Auto** / **Lease** / **Fair**), and
+  every backend row wears the matching pill — violet `lease`, slate `fair` —
+  on the Activity and Backends pages alike. The choice saves into
+  `appconf.yaml` and takes effect at the next probe, without a restart.
 - **Background reviews now read in the Overview.** A review running on a
   backend draws a violet `review · <conversation>` pill on that backend's
   Capacity row, a striped `⟲ review` row in the Activity graph and a
@@ -148,6 +153,17 @@ Entries before the rename keep the names that were current at the time.
   link opens Clients.
 
 ### Fixed
+
+- **The lease scheduler now serves the proxy, not just its tests.** A review
+  of the merged scheduler found the production path bypassed it. The registry
+  is now on by default with the documented defaults; a config `reload` pushes
+  settings and per-backend mode pins into the live engines; grants charge the
+  real authenticated tenant against one pool-wide fairness ledger; measured
+  prefill and decode rates feed the steal test, ranking and eviction; warm
+  growth comes from the cache model, not from residency. `stale_run_timeout_s`
+  now covers silence only — a long non-streaming run keeps its lease — and
+  knobs the code never honoured (`cold_prefill_fill`, `boost_after_s`,
+  `l_high_limit_low`, `l_target_*`) are gone from config and docs.
 
 - **The Logs list no longer pushed the window sideways.** On desktop the
   tables now stay inside their box: fixed column shares, long names and

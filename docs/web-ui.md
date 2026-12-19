@@ -19,7 +19,7 @@ The web UI is **off** unless a password is configured (`LLMHERD_UI_PASSWORD`, or
 The dashboard covers:
 
 - **Overview** — status at a glance over a selectable interval (default 15 min, up to `history_hours` — see below)
-- **Backends** — health, API type, load, and per-backend model lists: open a backend and every model is one row with a **serve switch** (hide it on that backend alone) and **Load** / **Unload**; **Model policy** in the page header opens the mode and the rules (below) and counts what is hidden. Also where backends are configured: **Add** (with **Test connection**), name, token, **Disable/Enable**, **Remove**, and whether the backend's response text is stored in the log (see [Request logging](request-log.md))
+- **Backends** — health, API type, load, and per-backend model lists: open a backend and every model is one row with a **serve switch** (hide it on that backend alone) and **Load** / **Unload**; **Model policy** in the page header opens the mode and the rules (below) and counts what is hidden. Also where backends are configured: **Add** (with **Test connection**), name, token, scheduler mode, **Disable/Enable**, **Remove**, and whether the backend's response text is stored in the log (see [Request logging](request-log.md))
 - **Tenants** — every queue identity with its queue depth and counters; **Block**, **Block IP**, **Unblock**. Registered tenants are two levels: open a row to edit or delete its keys
 - **Blocked** — disabled tenants, blocked ids and blocked IPs
 - **Logs** — the request log, by conversation or by request, and the conversation viewer — see [Logs and the conversation viewer](#logs-and-the-conversation-viewer)
@@ -50,6 +50,7 @@ The **Backends** page lists the configured backends and edits the backend list w
 - **Removing** one disables it now and drops it from the list at the next restart.
 - **Names:** a backend can have a **name** (`backends: - url: …` with `name: gpu-box` in `appconf.yaml`, or in the UI). The UI shows the name instead of `host:port`. Prometheus keeps `backend="host:port"` and adds `llmherd_backend_info{backend, name}` for dashboards.
 - **Log capture:** a backend can be marked **Redact log — do not save response text** (`redact_log: true` on its entry, shown as a `redacted` badge in the list). Its requests still log an entry with status, size and timing — only the response text is left out. See [Request logging](request-log.md).
+- **Scheduler:** each row wears a `lease` (violet) or `fair` (slate) pill — the scheduler serving it right now, the same pill and colours the Activity page uses. The editor's **Scheduler** pick (`auto` / `lease` / `fair`) pins the mode: `auto` (the default) runs lease whenever the backend's slot probe reports slots, fair otherwise; a pin holds whatever the probe says. The choice saves into `appconf.yaml` (`scheduler:` on the entry) and applies at the next probe — no restart. See [Scheduler settings](configuration.md#scheduler-settings).
 - **`--backend-urls`:** when given, the list is fixed and the page shows it read-only.
 
 ## Settings
