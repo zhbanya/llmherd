@@ -167,6 +167,10 @@ pub struct Slot {
     /// an `ACTIVE` lease that never produced anything — a live stream is
     /// never touched.
     pub produced: bool,
+    /// A request blocked at the prefill gate keeps this slot for the rest of
+    /// the pass: no other request may be assigned it (spec "Prefill gate").
+    /// Re-decided every pass.
+    pub gate_held_for: Option<SessionId>,
 }
 
 impl Slot {
@@ -188,6 +192,7 @@ impl Slot {
             reclaim_marked: false,
             top_reserved: false,
             produced: false,
+            gate_held_for: None,
         }
     }
 
@@ -343,10 +348,19 @@ pub struct Session {
     /// When this session's lease was last evicted; clears nothing by itself —
     /// the dashboard shows it as the `evicted_at` marker.
     pub evicted_at: Option<Instant>,
+    /// The session lost its lease to an eviction or a preemption: its next
+    /// grant is a resumption, so `low`/`background` face admission again and
+    /// the grant starts the steal immunity (`lease::note_readmitted`).
+    pub resume_pending: bool,
+    /// Prompt tokens of the last completed turn (0 until one completed).
+    pub last_prompt: u64,
+    /// `g_s`: EWMA of the per-turn prompt increase, the session's expected
+    /// growth at its next turn (spec "KV headroom margin").
+    growth: Option<f64>,
     /// Tenant this session belongs to, for the lease-seconds fairness ledger.
     pub tenant: String,
-    /// Fairness group within the tenant (slice 3 `policy.rs` sets it; the
-    /// default group weighs 1.0).
+    /// Fairness group within the tenant: the `X-Fairness-Group` claim, else
+    /// the group of the run's unboosted decision (its level).
     pub fairness_group: String,
 }
 
@@ -366,6 +380,9 @@ impl Session {
             last_run_start: None,
             immune_until: None,
             evicted_at: None,
+            resume_pending: false,
+            last_prompt: 0,
+            growth: None,
             tenant: String::new(),
             fairness_group: "default".to_string(),
         }
@@ -380,6 +397,62 @@ impl Session {
     /// Whether the typical run is known from history.
     pub fn typical_known(&self) -> bool {
         self.typical.runs() > 0
+    }
+
+    /// The class the session is treated as: a starved `low` boosted for this
+    /// run counts as `normal` until the run ends, in ranking, steals,
+    /// evictions and load signals alike (spec "Low boost when starved").
+    pub fn effective_class(&self) -> Class {
+        if self.class == Class::Low && self.run.as_ref().is_some_and(|r| r.boosted) {
+            Class::Normal
+        } else {
+            self.class
+        }
+    }
+
+    /// A turn completed with `prompt` tokens in and `completion` out: move the
+    /// expected growth. The first turn has no increase to measure, so its
+    /// answer stands in (the next prompt carries at least that). A prompt that
+    /// shrank was compacted and says nothing about growth.
+    pub fn note_prompt(&mut self, prompt: u64, completion: u64) {
+        if self.last_prompt == 0 {
+            self.growth = Some(completion as f64);
+        } else if prompt >= self.last_prompt {
+            let inc = (prompt - self.last_prompt) as f64;
+            let prev = self.growth.unwrap_or(inc);
+            self.growth = Some(prev + 0.3 * (inc - prev));
+        }
+        self.last_prompt = prompt;
+    }
+
+    /// `g_s`, tokens: 0 until a turn completed.
+    pub fn expected_growth(&self) -> f64 {
+        self.growth.unwrap_or(0.0)
+    }
+
+    /// Close the live run, when there is one: its start becomes the boost
+    /// clock and its length a sample of the typical run.
+    pub fn finish_run(&mut self, now: Instant) {
+        self.state = SessionState::Idle;
+        if let Some(run) = self.run.take() {
+            self.last_run_start = Some(run.started);
+            self.typical.note_run(now.saturating_duration_since(run.started).as_secs_f64());
+        }
+    }
+
+    /// A queued run start left without ever getting a slot: the run never
+    /// happened, so a retry starts a fresh one with its own clock.
+    ///
+    /// The starvation clock keeps running: an earlier run start stands, and a
+    /// session that never ran at all counts from its first refused attempt, or
+    /// its retries could never earn the boost.
+    pub fn abandon_run_start(&mut self, now: Instant) {
+        self.state = SessionState::Idle;
+        if let Some(run) = self.run.take() {
+            self.last_run_start.get_or_insert(run.started);
+        }
+        // Idle pruning counts from here.
+        self.last_turn_end.get_or_insert(now);
     }
 
     /// A request from this session arrived. Returns whether it started a run
@@ -405,11 +478,7 @@ impl Session {
             self.state = SessionState::ToolWait;
             return;
         }
-        self.state = SessionState::Idle;
-        if let Some(run) = self.run.take() {
-            self.last_run_start = Some(run.started);
-            self.typical.note_run(now.saturating_duration_since(run.started).as_secs_f64());
-        }
+        self.finish_run(now);
     }
 
     /// The session lost its connection: it is idle again, its run is over.
@@ -551,7 +620,7 @@ impl LoadSignals {
                     && s.session
                         .as_ref()
                         .and_then(|id| sessions.get(id))
-                        .is_some_and(|sess| sess.class.is_normal_or_higher())
+                        .is_some_and(|sess| sess.effective_class().is_normal_or_higher())
             })
             .count();
 
@@ -698,17 +767,30 @@ impl Engine {
     pub fn decision_level(&self, session: &str) -> i32 {
         self.sessions
             .get(session)
-            .and_then(|s| s.run.as_ref())
-            .and_then(|r| r.decision.as_ref())
-            .map(|d| d.level)
-            .unwrap_or_else(|| {
-                crate::scheduler::policy::class_level(
-                    self.sessions
-                        .get(session)
-                        .map(|s| s.class)
-                        .unwrap_or(Class::Normal),
-                )
+            .map(|s| {
+                let run = s.run.as_ref();
+                // The decision is made before the boost is known; a boosted
+                // run stands one step higher until it ends.
+                let boost = if s.effective_class() != s.class {
+                    crate::scheduler::policy::LEVEL_STEP
+                } else {
+                    0
+                };
+                run.and_then(|r| r.decision.as_ref())
+                    .map(|d| d.level)
+                    .unwrap_or_else(|| crate::scheduler::policy::class_level(s.class))
+                    + boost
             })
+            .unwrap_or_else(|| crate::scheduler::policy::class_level(Class::Normal))
+    }
+
+    /// The class `session` is treated as right now (`normal` when unknown):
+    /// see [`Session::effective_class`].
+    pub fn effective_class(&self, session: &str) -> Class {
+        self.sessions
+            .get(session)
+            .map(Session::effective_class)
+            .unwrap_or(Class::Normal)
     }
 
     /// `L_short`.
@@ -733,19 +815,32 @@ impl Engine {
         self.signals.note_lease_change(now, &self.slots, &self.sessions);
     }
 
-    /// Look a session up, creating it on first sight with its default typical.
+    /// How long past the boost period a `low` session is remembered: its boost
+    /// clock must still be there when a starved session comes back.
+    pub const BOOST_MEMORY_S: u64 = 86_400;
+
     /// Drop sessions that are IDLE, hold no lease, keep no residency, have
     /// no queue entry, and last completed a turn more than `waste_horizon_s`
     /// ago (spec "Session states": the map must not grow forever — one-turn
-    /// `anon-{rid}` sessions self-clean). Returns the dropped ids.
+    /// `anon-{rid}` sessions self-clean). A named `low` session stays for the
+    /// boost period plus a day, or its starvation clock would be lost before
+    /// it could fire. Returns the dropped ids.
     pub fn prune_idle(&mut self, now: Instant) -> Vec<String> {
         let horizon = Duration::from_secs(self.settings.waste_horizon_s);
+        let low_horizon = horizon.max(Duration::from_secs(
+            self.settings.low_boost_after_s.saturating_add(Self::BOOST_MEMORY_S),
+        ));
         let gone: Vec<String> = self
             .sessions
             .iter()
-            .filter(|(_, s)| {
+            .filter(|(id, s)| {
+                let keep = if s.class == Class::Low && !id.starts_with("anon-") {
+                    low_horizon
+                } else {
+                    horizon
+                };
                 s.state == SessionState::Idle
-                    && s.last_turn_end.is_some_and(|t| now.saturating_duration_since(t) > horizon)
+                    && s.last_turn_end.is_some_and(|t| now.saturating_duration_since(t) > keep)
             })
             .filter(|(id, _)| {
                 !self.slots.iter().any(|sl| {
@@ -764,6 +859,7 @@ impl Engine {
         gone
     }
 
+    /// Look a session up, creating it on first sight with its default typical.
     pub fn session_mut(&mut self, id: &str, class: Class) -> &mut Session {
         let default_run_s = self.settings.default_run_s as f64;
         let id = id.to_string();
@@ -783,18 +879,22 @@ impl Engine {
     }
 
     /// When the next deadline or grace expiry falls due, `None` when nothing is
-    /// timed. The per-engine timer sleeps until this.
-    pub fn next_expiry(&self) -> Option<Instant> {
+    /// timed. The per-engine timer sleeps until this. A `PARKED` lease past its
+    /// grace stays `PARKED` until someone takes the slot, so its old deadline is
+    /// no longer an event: counting it would make the timer fire without pause.
+    pub fn next_expiry(&self, now: Instant) -> Option<Instant> {
         self.slots
             .iter()
             .filter(|s| s.state != LeaseState::Free)
-            .filter_map(|s| s.hard_deadline)
+            .filter_map(|s| s.hard_deadline.map(|d| (s.state, d)))
+            .filter(|(state, d)| *state != LeaseState::Parked || *d > now)
+            .map(|(_, d)| d)
             .min()
     }
 
     /// Sleep duration until [`Self::next_expiry`].
     pub fn time_to_next_expiry(&self, now: Instant) -> Option<Duration> {
-        self.next_expiry()
+        self.next_expiry(now)
             .map(|d| d.saturating_duration_since(now))
     }
 }
@@ -901,6 +1001,8 @@ mod tests {
             max_queue_s: None,
             reclaim: false,
             uncached_tokens: 0,
+            reserve_tokens: 0,
+            no_kv_guard: false,
             bypass_prefill_gate: false,
             boosted: false,
         });
@@ -1041,19 +1143,38 @@ mod tests {
     fn expiries() {
         let s = settings();
         let mut engine = Engine::new("http://e", 2, &s);
-        assert_eq!(engine.next_expiry(), None);
-        assert!(engine.expired_leases(t0()).is_empty());
         let now = t0();
+        assert_eq!(engine.next_expiry(now), None);
+        assert!(engine.expired_leases(now).is_empty());
         engine.slots[0].state = LeaseState::Held;
         engine.slots[0].hard_deadline = Some(now + Duration::from_secs(600));
         engine.slots[1].state = LeaseState::Parked;
         engine.slots[1].hard_deadline = Some(now + Duration::from_secs(60));
-        assert_eq!(engine.next_expiry(), Some(now + Duration::from_secs(60)));
+        assert_eq!(engine.next_expiry(now), Some(now + Duration::from_secs(60)));
         assert_eq!(
             engine.time_to_next_expiry(now),
             Some(Duration::from_secs(60))
         );
         assert!(engine.expired_leases(now + Duration::from_secs(61)).contains(&1));
         assert!(!engine.expired_leases(now).contains(&1));
+        // A park past its grace is no event any more (the timer would spin on
+        // it); a HELD lease past its deadline still is.
+        let late = now + Duration::from_secs(61);
+        assert_eq!(engine.next_expiry(late), Some(now + Duration::from_secs(600)));
+        engine.slots[0].state = LeaseState::Free;
+        assert_eq!(engine.time_to_next_expiry(late), None);
+    }
+
+    #[test]
+    fn growth_is_an_ewma_of_the_prompt_increase() {
+        let mut s = Session::new("s".to_string(), Class::Normal, 600.0);
+        assert_eq!(s.expected_growth(), 0.0);
+        s.note_prompt(50_000, 800);
+        assert_eq!(s.expected_growth(), 800.0, "first turn: its answer stands in");
+        s.note_prompt(52_000, 100);
+        assert!((s.expected_growth() - 1_160.0).abs() < 1e-6);
+        // A compacted conversation says nothing about growth.
+        s.note_prompt(10_000, 100);
+        assert!((s.expected_growth() - 1_160.0).abs() < 1e-6);
     }
 }

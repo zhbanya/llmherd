@@ -12,7 +12,7 @@ What share of engine time the scheduler lost — to avoidable re-prefills and to
 
 ### Requirement: Re-prefill waste accounting
 
-Per request the proxy SHALL compute waste from measured timings only: wasted tokens are the re-read of the prefix the engine had already seen for the session (previous prompt length minus the measured cache hit); wasted seconds are the request's measured prefill seconds scaled by that share, counted as whole-engine seconds. A request counts only when the session's previous request ended within `waste_horizon_s` (1800 s). The first prefill of a session and genuinely new tokens never count.
+Per request the proxy SHALL compute waste from measured timings only: wasted tokens are the re-read of the prefix the engine had already seen for the session (`min(previous prompt, this prompt)` minus the measured cache hit, never below zero); wasted seconds are the request's measured prefill seconds times wasted tokens over the tokens actually processed (prompt minus hit), counted as whole-engine seconds. A request counts only when the session's previous request ended within `waste_horizon_s` (1800 s). The first prefill of a session and genuinely new tokens never count.
 
 #### Scenario: Evicted prefix is waste
 
@@ -32,7 +32,7 @@ Per request the proxy SHALL compute waste from measured timings only: wasted tok
 #### Scenario: Seen-prefix is a lower bound
 
 - **WHEN** the harness dropped reasoning tokens from the history between turns
-- **THEN** E is the previous request's full prompt length, a safe lower bound of what the engine had seen, so nothing real is counted and nothing unseen is
+- **THEN** E is the previous request's full prompt length, a safe lower bound of what the engine had seen, and tokens the new prompt no longer contains are not counted as re-read
 
 ### Requirement: Reservation waste and reservation cost
 
@@ -60,3 +60,12 @@ The same buckets SHALL supply: `waste_of_busy` (same numerator over seconds with
 
 - **WHEN** top throttling leaves a slot idle for 30 s while its turn decodes
 - **THEN** those seconds appear under `throttle_cost` and not in waste
+
+### Requirement: Per-class scheduler metrics
+
+`/metrics` SHALL export per lease engine, re-prefill waste and queue wait by priority class, and for the engine as a whole: stalled seconds, evictions by cause, steals, the prediction miss ratio, warm-guess accuracy, slot utilisation and `top`'s decode speed. A fair-mode backend exports none of them.
+
+#### Scenario: A lease engine is scraped
+
+- **WHEN** a lease engine has served requests of two classes
+- **THEN** the queue-wait series carries one row per class, and a fair backend in the same scrape has no scheduler series

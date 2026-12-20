@@ -696,7 +696,7 @@ const priCtl = (o, tag) => {
  * marked as such. Fair-mode requests carry no stall and draw no badge.
  */
 const STALL_LABEL = {
-  engine_unavailable: 'Engine unavailable',
+  engine_unavailable: 'Engine offline',
   top_throttle: 'Paused for top priority',
   load_high: 'Engine busy',
   higher_active: 'Normal work running',
@@ -705,11 +705,11 @@ const STALL_LABEL = {
   no_slot: 'All slots busy',
   slot_held_for_return: 'Slot held for a tool call',
   slot_parked: 'Slot kept for a follow-up',
-  eviction_budget: 'Eviction budget spent',
-  victim_immune: 'Victim is eviction-immune',
-  waiting_turn_end: 'Waiting for a turn to end',
-  prefill_gate_top: 'Prefill waits behind a top turn',
-  prefill_gate: 'Prefill gate busy',
+  eviction_budget: 'Eviction limit reached',
+  victim_immune: 'Recently restored session',
+  waiting_turn_end: 'Waiting for a turn to finish',
+  prefill_gate_top: 'Prefill held for top priority',
+  prefill_gate: 'Waiting for another prefill',
   queued_behind: 'Waiting in line',
 };
 /** The stall map of one poll: session tag -> {code, nums, evicted_s}. */
@@ -1822,6 +1822,8 @@ function renderBackendStats(ov) {
       + (nums.length ? `<div class="lb-nums mono">${nums.map(n => `<span>${esc(n)}</span>`).join('')}</div>` : '')
       + (warm && warm.entry_limit_suggestion != null
         ? `<div class="lb-warm">warm: prompt-cache entries bind — try <code>HALOGEN_CACHE_ENTRIES ≈ ${esc(String(warm.entry_limit_suggestion))}</code></div>` : '')
+      + (warm && Array.isArray(warm.warnings) ? warm.warnings : [])
+        .map(m => `<div class="lb-warm">${esc(m)}</div>`).join('')
       + '</td></tr>';
   };
   setHTML($('#ov-backends'), ov.backends.length ? `<table class="table table-striped">

@@ -41,7 +41,7 @@ pub fn class_level(class: Class) -> Level {
 }
 
 /// How long a run may sit before the scheduler answers it a 429. A `top` run is
-/// bound by `settings.scheduler.top_run_max_s` (default 7200 s); other classes
+/// bound by `settings.scheduler.top_run_bound_s` (default 7200 s); other classes
 /// are bound by `max_queue_s` instead, so this is unbounded.
 pub const UNBOUNDED: Duration = Duration::from_secs(u64::MAX / 2);
 
@@ -85,7 +85,7 @@ impl SessionKind {
 pub struct LoadSnapshot {
     /// Slots on the engine.
     pub s: usize,
-    /// Admission headroom `S - 1`.
+    /// Admission headroom `H = floor(S/2)`.
     pub h: usize,
     /// Busy (`ACTIVE` + `HELD`) leases.
     pub b: usize,
@@ -340,7 +340,8 @@ pub struct PolicyContext<'a> {
     pub load: LoadSnapshot,
     /// The tenant the run is billed to.
     pub tenant: &'a str,
-    /// The fairness group (see [`fairness_group_of`]).
+    /// The `X-Fairness-Group` claim; empty = the policy's default, the run's
+    /// unboosted level.
     pub fairness_group: &'a str,
     /// The tenant's fairness weight inside the group (default 1.0).
     pub fairness_weight: f64,
@@ -358,7 +359,7 @@ impl<'a> PolicyContext<'a> {
             boosted: false,
             load: LoadSnapshot::default(),
             tenant: "",
-            fairness_group: "default",
+            fairness_group: "",
             fairness_weight: 1.0,
         }
     }
@@ -505,7 +506,12 @@ impl PriorityPolicy for DefaultPolicy {
             capabilities,
             yields,
             steal_k: s.k_same as u64,
-            fairness_group: ctx.fairness_group.to_string(),
+            // The unboosted level: a boosted `low` run never spends the tenant's
+            // `normal` share.
+            fairness_group: match ctx.fairness_group.trim() {
+                "" => default_fairness_group(ctx.class),
+                claimed => claimed.to_string(),
+            },
             fairness_weight: if ctx.fairness_weight > 0.0 {
                 ctx.fairness_weight
             } else {
@@ -535,20 +541,10 @@ pub fn policy_by_name(
     }
 }
 
-/// The fairness group of a request: its `X-Fairness-Group` header value, else
-/// the client (tenant) id as the default group. The dispatcher calls this at
-/// intake and stores the result on the session and the queued request.
-pub fn fairness_group_of(header_value: Option<&str>, client_id: &str) -> String {
-    match header_value.map(str::trim) {
-        Some(v) if !v.is_empty() => v.to_string(),
-        _ => {
-            if client_id.trim().is_empty() {
-                "default".to_string()
-            } else {
-                client_id.to_string()
-            }
-        }
-    }
+/// The fairness group a run belongs to when its request names none: the level
+/// its class stands at, so tenants are compared inside one priority level.
+pub fn default_fairness_group(class: Class) -> String {
+    format!("level-{}", class_level(class))
 }
 
 /// The session's stored decision for its live run, `None` between runs. The
@@ -591,19 +587,9 @@ pub fn capabilities_of(engine: &Engine, session: &str) -> Capabilities {
 }
 
 /// The level a session's runs disturb others at: the stored decision when the
-/// run has one, else the class' table level.
+/// run has one, else the class' table level, plus a live starvation boost.
 pub fn level_of(engine: &Engine, session: &str) -> i32 {
-    decision_of(engine, session)
-        .map(|d| d.level)
-        .unwrap_or_else(|| {
-            class_level(
-                engine
-                    .sessions
-                    .get(session)
-                    .map(|s| s.class)
-                    .unwrap_or(Class::Normal),
-            )
-        })
+    engine.decision_level(session)
 }
 
 /// The run-start inputs a policy reads besides the session's own state and the
@@ -917,11 +903,12 @@ mod tests {
         // "A high request keeps its place through a big prefill": the decision
         // ranks, so a high waits at the gate behind one prefill and still goes
         // before the normal queue when the gate frees.
-        let mut engine = eng(2);
+        let mut engine = eng(3);
         for id in ["normal1", "high1", "normal2"] {
             engine.session_mut(id, if id == "high1" { Class::High } else { Class::Normal });
         }
         let mut gate = crate::scheduler::gate::PrefillGate::new();
+        lease::dispatch_turn(&mut engine, 0, "normal1", t);
         gate.note_prefill_started("normal1", t);
         let q = |id: &str, arrived: Instant| QueuedRequest {
             session: id.to_string(),
@@ -934,6 +921,8 @@ mod tests {
             max_queue_s: None,
             reclaim: false,
             uncached_tokens: 50_000,
+            reserve_tokens: 0,
+            no_kv_guard: false,
             bypass_prefill_gate: false,
             boosted: false,
         };
@@ -979,7 +968,6 @@ mod tests {
         }
     }
     fn _unused(_: PassOutcome, _: &AllowAll, _: &dyn Fn(&str, Stall)) {}
-    fn _lease(_: &mut Engine, _: &lease::LenderReturn) {}
 
     /// "Fairness among lease-mode tenants": lease-seconds per (tenant, group)
     /// with a half-life decay, charged by the pass on ACTIVE/HELD moves.
@@ -989,19 +977,16 @@ mod tests {
         let s = settings();
         assert_eq!(s.fair_half_life_s, 1800);
 
-        // Half-life decay: a charge halves after one half-life, and the weight
-        // divides the share (the rank key's term).
+        // Half-life decay: a charge halves after one half-life.
         let mut ledger = FairnessLedger::new();
-        ledger.charge_busy(&[("a".to_string(), "g".to_string())], t, 1800.0);
-        ledger.charge_busy(&[("a".to_string(), "g".to_string())], at(t, 900), 1800.0);
+        ledger.charge_busy("http://e", &[("a".to_string(), "g".to_string())], t, 1800.0);
+        ledger.charge_busy("http://e", &[("a".to_string(), "g".to_string())], at(t, 900), 1800.0);
         assert!((ledger.usage("a", "g", t, 1800.0) - 900.0).abs() < 0.01);
-        ledger.charge_busy(&[("a".to_string(), "g".to_string())], at(t, 2700), 1800.0);
+        ledger.charge_busy("http://e", &[("a".to_string(), "g".to_string())], at(t, 2700), 1800.0);
         assert!(
             (ledger.usage("a", "g", at(t, 2700), 1800.0) - 2250.0).abs() < 1.0,
             "900 decays to 450 over the 1800 s, then the 1800 s accrued lands"
         );
-        ledger.set_weight("g", 3.0);
-        assert!((ledger.share("a", "g", at(t, 2700), 1800.0) - 750.0).abs() < 0.5);
         // New tenants start at zero.
         assert_eq!(ledger.usage("new", "g", at(t, 2700), 1800.0), 0.0);
 
@@ -1051,6 +1036,8 @@ mod tests {
             max_queue_s: None,
             reclaim: false,
             uncached_tokens: 0,
+            reserve_tokens: 0,
+            no_kv_guard: false,
             bypass_prefill_gate: false,
             boosted: false,
         };
@@ -1085,11 +1072,11 @@ mod tests {
         assert_eq!(boosted.fairness_group, plain.fairness_group);
         assert_eq!(boosted.fairness_weight, plain.fairness_weight);
 
-        // The X-Fairness-Group intake helper: header value, else the client id.
-        assert_eq!(fairness_group_of(Some("slow"), "acme"), "slow");
-        assert_eq!(fairness_group_of(None, "acme"), "acme");
-        assert_eq!(fairness_group_of(Some("  "), "acme"), "acme");
-        assert_eq!(fairness_group_of(None, ""), "default");
+        // No claim: the group is the run's unboosted level.
+        let mut c = ctx(Class::Low);
+        c.fairness_group = "  ";
+        c.boosted = true;
+        assert_eq!(p.decide(&c).fairness_group, "level-100");
 
         // Fairness only orders queued work: charging a busy tenant never lets it
         // take a lease (no steal, no eviction here) — an idle request with no
@@ -1107,11 +1094,13 @@ mod tests {
             max_queue_s: None,
             reclaim: false,
             uncached_tokens: 0,
+            reserve_tokens: 0,
+            no_kv_guard: false,
             bypass_prefill_gate: false,
             boosted: false,
         });
         let mut ledger = FairnessLedger::new();
-        ledger.charge_busy(&[("q".to_string(), "default".to_string())], t, 1800.0);
+        ledger.charge_busy("http://e", &[("q".to_string(), "default".to_string())], t, 1800.0);
         let mut sink = Collect::default();
         let out = schedule(&mut engine, &mut ledger, &mut AllowAll, t, &mut sink);
         assert_eq!(out.dispatched, vec![("q".to_string(), 0)], "usage never blocks");

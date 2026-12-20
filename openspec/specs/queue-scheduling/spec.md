@@ -217,16 +217,16 @@ One policy function SHALL decide each run's priority at run start and store the 
 #### Scenario: Default capability grants
 
 - **WHEN** the default policy decides a class
-- **THEN** `top` gets `preempt`, `throttle_at_turn`, `steal_held`, `reserve_idle`, `bypass_prefill_gate`; `high` and `normal` get `steal_held` and `reserve_idle`; `low` gets `steal_held` alone (background and same-class by the steal test); `background` gets none — `preempt` takes any lower lease at a turn boundary, `throttle_at_turn` pauses lower levels while its turn decodes, `steal_held` may take HELD leases under the steal test, `reserve_idle` keeps a parked lease during its grace, `bypass_prefill_gate` skips only the top-blocking gate rule
+- **THEN** `top` gets `preempt`, `throttle_at_turn`, `steal_held`, `reserve_idle`, `bypass_prefill_gate`; `high` and `normal` get `steal_held` and `reserve_idle`; `low` gets `steal_held` alone (background and same-class by the steal test); `background` gets none — `preempt` takes any lower lease at a turn boundary, `throttle_at_turn` pauses lower levels while its turn decodes, `steal_held` may take HELD leases under the steal test, `reserve_idle` keeps a parked lease during its grace, `bypass_prefill_gate` skips the whole prefill gate
 
 #### Scenario: bypass_prefill_gate scope
 
 - **WHEN** a `top` request's large prefill arrives while another prefill runs on the engine
-- **THEN** the gate's top-blocking rule does not hold it, but the one-prefill-at-a-time rule still queues it (proposed reading, pending operator confirmation)
+- **THEN** no gate rule holds it, one-prefill-at-a-time included: nothing the scheduler controls may delay `top`
 
 ### Requirement: Fairness among lease-mode tenants
 
-In lease-mode engines, equal-cost requests SHALL rank by a decayed lease-seconds sum per (tenant, fairness group) divided by `fairness_weight` (ACTIVE and HELD time count, half-life `fair_half_life_s`, new tenants start at zero). The tenant key is the authenticated tenant that sent the request, never the session id. The ledger lives at pool level — one ledger per engine pool — taking the engine's lock before the pool's. Fairness only orders queued requests; it never preempts, steals or evicts.
+In lease-mode engines, equal-cost requests SHALL rank by a decayed lease-seconds sum per (tenant, fairness group) divided by `fairness_weight` (ACTIVE and HELD time count, half-life `fair_half_life_s`, new tenants start at zero). The tenant key is the authenticated tenant that sent the request, never the session id. The fairness group is the request's `X-Fairness-Group` (authenticated requests only), else the level of the run's unboosted decision. The ledger lives at pool level — one ledger per engine pool, each engine charging the time since its own last pass — taking the engine's lock before the pool's. Fairness only orders queued requests; it never preempts, steals or evicts.
 
 #### Scenario: Held time spends the tenant's share
 
@@ -237,3 +237,8 @@ In lease-mode engines, equal-cost requests SHALL rank by a decayed lease-seconds
 
 - **WHEN** one tenant queues requests from ten sessions while a second tenant sends one request
 - **THEN** the ten sessions draw on the tenant's single ledger entry, and the second tenant ranks ahead on total lease-seconds
+
+#### Scenario: Engines of one pool charge independently
+
+- **WHEN** a tenant holds one lease on each of two engines whose passes interleave
+- **THEN** it is charged the full held time of both leases

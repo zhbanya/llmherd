@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::scheduler::config::SchedulerSettings;
+use crate::scheduler::warm::EvictedCheck;
 
 /// Halogen's prefill chunk (`HALOGEN_PREFILL_CHUNK`): long prompts are read in
 /// pieces of this size, and a `cache_n` that keeps landing on a multiple of it
@@ -303,6 +304,8 @@ pub struct WarmEntry {
     pub max_tokens: u64,
     /// When it was last served.
     pub last_used: Instant,
+    /// The engine's cumulative `evicted` counter when it was last served.
+    pub evicted_mark: u64,
     /// Slot it owns, on a `slot_bound` engine.
     pub owner_slot: Option<usize>,
 }
@@ -351,6 +354,15 @@ pub struct CacheModel {
     pub entries_per_conv: f64,
     /// Window the average reservation is taken over (`warm_window_s`).
     pub warm_window_s: u64,
+    /// How many conversations the calibrated estimate trusts to be warm
+    /// (`None` until measured). Never above `min(W_pool, W_entries)`.
+    warm_limit: Option<usize>,
+    /// The latest `evicted` counter and `pool.held_regions` from `/cache`.
+    evicted: u64,
+    held_regions: Option<u64>,
+    /// Whether any `/cache` counters arrived yet: the first reading is the
+    /// baseline, not growth.
+    counted: bool,
     /// Warm conversations, most recently used first.
     warm: VecDeque<WarmEntry>,
     /// `(when, reservation)` of turns inside `warm_window_s`, oldest first.
@@ -379,6 +391,10 @@ impl CacheModel {
             max_entries: None,
             entries_per_conv: DEFAULT_ENTRIES_PER_CONV,
             warm_window_s: settings.warm_window_s,
+            warm_limit: None,
+            evicted: 0,
+            held_regions: None,
+            counted: false,
             warm: VecDeque::new(),
             reservations: VecDeque::new(),
             rbar_history: VecDeque::new(),
@@ -406,6 +422,27 @@ impl CacheModel {
         )
     }
 
+    /// Take the engine's mode and capacity from a later poll: `/cache` may only
+    /// start answering after the model was built. What is known warm stays.
+    pub fn reconfigure(
+        &mut self,
+        kv_mode: KvMode,
+        evict_rule: EvictRule,
+        kv_capacity_tokens: u64,
+        capacity_source: CapacitySource,
+    ) {
+        self.kv_mode = kv_mode;
+        self.evict_rule = evict_rule;
+        self.kv_capacity_tokens = kv_capacity_tokens;
+        self.capacity_source = capacity_source;
+    }
+
+    /// The calibrated capacity, in conversations.
+    pub fn set_warm_limit(&mut self, limit: usize) {
+        self.warm_limit = Some(limit.max(1));
+        self.prune();
+    }
+
     /// A conversation was served on this engine: it becomes the newest warm one.
     /// On a `slot_bound` engine taking a slot from someone else makes that one
     /// cold.
@@ -426,6 +463,7 @@ impl CacheModel {
                 entry.ctx_tokens = ctx_tokens;
                 entry.max_tokens = max_tokens;
                 entry.last_used = now;
+                entry.evicted_mark = self.evicted;
                 entry.owner_slot = slot;
                 self.warm.push_front(entry);
             }
@@ -435,6 +473,7 @@ impl CacheModel {
                 ctx_tokens,
                 max_tokens,
                 last_used: now,
+                evicted_mark: self.evicted,
                 owner_slot: slot,
             });
         }
@@ -480,6 +519,12 @@ impl CacheModel {
     /// read, so the window can sit a little over capacity instead of clipping
     /// every conversation that does not fit.
     pub fn prune(&mut self) {
+        // The entry limit and the calibration cap the COUNT, whatever the pool
+        // still holds in tokens.
+        if self.kv_mode == KvMode::SharedPool {
+            let limit = self.warm_limit.unwrap_or(usize::MAX).min(self.w_entries());
+            self.warm.truncate(limit.max(1));
+        }
         loop {
             let total: u64 = self.warm.iter().map(WarmEntry::reservation).sum();
             if total <= self.kv_capacity_tokens || self.warm.is_empty() {
@@ -503,15 +548,24 @@ impl CacheModel {
         }
     }
 
-    /// Is this session believed warm? On a `slot_bound` engine its owning slot
-    /// must be the slot it is asking about; the shared-pool window does not
-    /// apply.
+    /// Is this session believed warm? On a shared pool it must be inside the
+    /// LRU window, and — when the engine forgot anything since its last turn —
+    /// among the `held_regions` most recently used conversations. On a
+    /// `slot_bound` engine its owning slot must be the slot it is asking about;
+    /// the shared-pool window does not apply.
     pub fn is_warm(&self, session: &str, slot: Option<usize>) -> bool {
         self.warm
             .iter()
-            .find(|w| w.session == session)
-            .is_some_and(|w| match self.kv_mode {
-                KvMode::SharedPool => true,
+            .enumerate()
+            .find(|(_, w)| w.session == session)
+            .is_some_and(|(rank, w)| match self.kv_mode {
+                KvMode::SharedPool => EvictedCheck {
+                    evicted_grew: self.evicted > w.evicted_mark,
+                    rank: Some(rank),
+                    warm_regions: self.held_regions.map_or(usize::MAX, |r| r as usize),
+                    model_len: self.warm.len(),
+                }
+                .passes(),
                 KvMode::SlotBound => match (w.owner_slot, slot) {
                     (Some(owned), Some(asked)) => owned == asked,
                     (Some(_), None) => false,
@@ -616,6 +670,15 @@ impl CacheModel {
         if let Some(e) = counters.entries_per_conversation() {
             self.entries_per_conv = e;
         }
+        // The first reading, and one after an engine restart, is a baseline.
+        if !self.counted || counters.evicted < self.evicted {
+            for w in self.warm.iter_mut() {
+                w.evicted_mark = counters.evicted;
+            }
+        }
+        self.counted = true;
+        self.evicted = counters.evicted;
+        self.held_regions = counters.held_regions;
     }
 }
 
@@ -1199,9 +1262,8 @@ mod tests {
         assert_eq!(m.w_entries(), 2);
         assert_eq!(m.warm_capacity(), 2);
         assert_eq!(m.binding_limit(), WarmLimit::Entries);
-        // Every conversation is still resident in the model; what the entry
-        // limit binds is the capacity the estimate may assume.
-        assert_eq!(m.warm_len(), 4, "residency is the pool's, the limit is assumed");
+        assert_eq!(m.warm_len(), 2, "the entry limit caps the warm window");
+        assert!(!m.is_warm("c0", None));
         assert_eq!(m.rank("c3"), Some(0), "the newest stays");
         assert_eq!(m.entry_limit_suggestion(), Some(28), "e × W_pool = 7 × 4");
 

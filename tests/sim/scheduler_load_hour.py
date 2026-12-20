@@ -71,6 +71,10 @@ SCHED = {
     "prefill_gate_max_wait_s": 2,
     "warm_window_s": 300,
     "fair_half_life_s": 60,
+    # The KV floors are tokens, so they scale with the 4k pool: at the default
+    # 2048 / 8192 the background floor alone is twice the whole pool and no
+    # background run could ever be admitted beside a warm normal conversation.
+    "kv_margin_floor": {"low": 50, "background": 100},
 }
 
 KEY = "simkey-loadhour-0001"
@@ -116,7 +120,7 @@ class Poller(threading.Thread):
 
 def agent(proxy, out, name, turns, priority=None, prompt_tok=1500, growth=400,
           tool_turns=0, tool_wait=0.0, tool_timeout=None, start_delay=0.0,
-          warm_after=0):
+          warm_after=0, max_queue_s=None):
     """One client: `turns` sequential chat turns with a tool wait between them.
 
     The first turn of a run pays a cold prefill; the follow-ups answer the tool
@@ -132,7 +136,7 @@ def agent(proxy, out, name, turns, priority=None, prompt_tok=1500, growth=400,
             name, "halogen-mock", priority=priority, key=KEY, timeout=45,
             prompt=f"turn {i} of {name} " + ("x" * 40),
             extra=extra,
-            tool_timeout=tool_timeout,
+            tool_timeout=tool_timeout, max_queue_s=max_queue_s,
             mock={"Prefill-Tok": tok, "Cached-Tok": 0 if i == 0 else prompt_tok + (i - 1) * growth,
                   "Decode-Tok": 700, "Tool-Turns": tool_turns if i == 0 else 0},
         )
@@ -192,10 +196,10 @@ def main():
         threading.Thread(target=agent, args=(proxy, results, "norm-4", 3), kwargs=dict(prompt_tok=600, growth=100)),
         # background batch indexer: cold 3k prefills back to back
         threading.Thread(target=agent, args=(proxy, results, "bg-index", 4),
-                         kwargs=dict(priority="background", prompt_tok=3000, growth=200)),
+                         kwargs=dict(priority="background", prompt_tok=3000, growth=200, max_queue_s=5)),
         # the low tenant: an early run, then a long starved gap, then a boosted run
         threading.Thread(target=agent, args=(proxy, results, "low-slow", 1),
-                         kwargs=dict(priority="low", start_delay=0.0)),
+                         kwargs=dict(priority="low", start_delay=0.0, max_queue_s=5)),
     ]
     t0 = time.time()
     print("hour replay starts", flush=True)
@@ -273,8 +277,15 @@ def main():
           f"engine evictions={engine_evicted}, big prefills={len(big)}, "
           f"stall codes={sorted(poller.stall_codes)}")
 
-    rep.check("every turn was served (no class starved to death)",
-              not failed, f"failed: {failed[:5]}")
+    # `low` and `background` may be refused while starting them would push a warm
+    # normal conversation out of the pool (spec "KV headroom margin"): that is a
+    # 429 naming the rule. Nothing else may fail, and no higher class ever.
+    refused = [(n, i) for n, i, r in results
+               if n in ("bg-index", "low-slow") and r.code == 429
+               and r.header("X-Queue-Stall") in ("kv_headroom", "load_high", "higher_active")]
+    lost = [f for f in failed if (f[0], f[1]) not in refused]
+    rep.check("every turn was served or refused by an admission rule",
+              not lost, f"refused: {refused}, lost: {lost[:5]}")
     rep.check("the starved low run eventually ran (boost)", low_late.code == 200,
               f"low late run answered {low_late.code} after {low_late.secs:.1f}s")
     rep.check("displacements stayed inside the eviction budget",

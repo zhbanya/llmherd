@@ -122,15 +122,15 @@ pub struct SchedulerSettings {
     /// `k_same ×` the eviction cost.
     #[serde(default = "d_k_same")]
     pub k_same: u32,
-    /// Steal factor for a higher-class victim (lower than `k_same`: the
-    /// higher class' own edge is its rank).
+    /// Steal factor when a higher level borrows a `normal` hold (lower than
+    /// `k_same`: the requester's own edge is its rank).
     #[serde(default = "d_k_high")]
     pub k_high: u32,
-    /// Seconds a lease must be held before it may be stolen at all.
+    /// Fixed floor of the steal test: the victim's predicted return must be at
+    /// least this far away on top of `k ×` its re-prefill stall.
     #[serde(default = "d_min_steal_s")]
     pub min_steal_s: u64,
-    /// Seconds of grace for a client that vanished mid-stream (network, not a
-    /// tool wait, is the likely reason).
+    /// Seconds added to a tool timeout to get the hard deadline of the wait.
     #[serde(default = "d_network_grace_s")]
     pub network_grace_s: u64,
     /// Tool-wait bound when neither the harness header nor a profile timeout
@@ -147,7 +147,8 @@ pub struct SchedulerSettings {
     /// may take the slot.
     #[serde(default = "d_top_park_s")]
     pub top_park_s: u64,
-    /// A lease younger than this is never stolen (anti-thrash immunity).
+    /// How long a session restored after an eviction cannot be stolen from
+    /// (it may still be evicted).
     #[serde(default = "d_evict_immunity_s")]
     pub evict_immunity_s: u64,
     /// Scheduler evictions + steals an engine may spend per 10 min window
@@ -157,7 +158,7 @@ pub struct SchedulerSettings {
     /// Expected length of a short turn, before history says otherwise.
     #[serde(default = "d_default_short_s")]
     pub default_short_s: u64,
-    /// A turn expected past this counts as long for the L_long bank.
+    /// A past tool wait longer than this marks the session long-tool-prone.
     #[serde(default = "d_long_threshold_s")]
     pub long_threshold_s: u64,
     /// Lindy growth: an tool wait already older than its prediction grows by
@@ -232,7 +233,7 @@ pub struct SchedulerSettings {
     #[serde(default = "d_low_boost_after_s")]
     pub low_boost_after_s: u64,
     /// How many yielding run starts may sit queued while the engine is
-    /// overloaded before the admission rescue closes.
+    /// overloaded; one more is answered `429`.
     #[serde(default = "d_queue_max")]
     pub queue_max: u32,
     /// Which [`crate::scheduler::policy::PriorityPolicy`] decides run priorities.
@@ -240,7 +241,7 @@ pub struct SchedulerSettings {
     #[serde(default = "d_policy")]
     pub policy: String,
     /// How long a `top` run may wait for a slot before the scheduler answers it
-    /// a `429` (its run-duration bound), seconds.
+    /// a `429`, seconds. A run that got its slot is not bounded.
     #[serde(default = "d_top_run_bound_s")]
     pub top_run_bound_s: u64,
     /// How long the engine holds lower work when a `top` request arrives with no

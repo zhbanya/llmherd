@@ -5521,6 +5521,9 @@ pub async fn run_worker(state: Arc<AppState>) {
                                         c.starts_with("text/event-stream") || c.contains("ndjson")
                                     });
                                     let mut first_token: Option<std::time::Instant> = None;
+                                    // Lease mode: whether this turn may still
+                                    // hold the prefill gate.
+                                    let mut prefilling = lease_session.is_some() && streaming;
                                     while let Some(chunk_res) = stream.next().await {
                                         match chunk_res {
                                             Ok(chunk) => {
@@ -5558,14 +5561,20 @@ pub async fn run_worker(state: Arc<AppState>) {
                                                         (now - started).as_secs_f64(),
                                                     );
                                                     run.update(|r| r.first_token = Some(now));
-                                                    // The prefill is over:
-                                                    // free the gate's holder
-                                                    // (lease mode only).
-                                                    if let Some(sess) = lease_session.as_deref() {
-                                                        state_clone.scheduler.note_prefill_done(
-                                                            &backend_url, sess,
-                                                        );
-                                                    }
+                                                }
+                                                // The first output of any kind —
+                                                // a tool call counts as much as
+                                                // text — ends the prefill: free
+                                                // the gate. A whole (non-stream)
+                                                // answer frees it at turn end.
+                                                if prefilling
+                                                    && crate::metrics::is_generated_output(&chunk)
+                                                    && let Some(sess) = lease_session.as_deref()
+                                                {
+                                                    prefilling = false;
+                                                    state_clone
+                                                        .scheduler
+                                                        .note_prefill_done(&backend_url, sess);
                                                 }
                                                 if est > 0 {
                                                     live_tokens += est;
@@ -9940,8 +9949,9 @@ mod tests {
         let state = new_test_state(vec!["http://gate-e:8080".into()]);
         state.scheduler.set_enabled(true);
         let url = "http://gate-e:8080";
+        // Three slots: the gate-blocked request keeps the one it was assigned.
         assert_eq!(
-            state.scheduler.sync_backend(url, Some(crate::config::SchedulerMode::Lease), Some(2)),
+            state.scheduler.sync_backend(url, Some(crate::config::SchedulerMode::Lease), Some(3)),
             crate::scheduler::config::SchedulerKind::Lease
         );
         // The gate busy-holder: a big cold run start passes and leases.

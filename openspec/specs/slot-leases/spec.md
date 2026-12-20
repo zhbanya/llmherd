@@ -78,6 +78,16 @@ After every engine event (request, response, streaming progress, disconnect) the
 - **WHEN** a `HELD` lease's deadline passes while no request arrives
 - **THEN** the park timer fires, the lease becomes `PARKED`, and a queued request may take the slot
 
+#### Scenario: An expired grace fires once
+
+- **WHEN** a `PARKED` lease passes its grace and no request takes the slot
+- **THEN** the lease stays `PARKED` for its holder and the past expiry schedules no further pass
+
+#### Scenario: Every pass judges a request by its own numbers
+
+- **WHEN** a run start was refused and a later pass is caused by the timer, another request, a turn end or a disconnect
+- **THEN** it is judged by its own context, `max_tokens`, expected growth and `X-No-Kv-Guard`, never by another request's and never by zeros
+
 #### Scenario: Completion feeds the rates
 
 - **WHEN** a completion reports prompt tokens, prompt seconds and generated tokens
@@ -135,18 +145,28 @@ A request SHALL take a `HELD` lease of session v (never `top`, class ≤ request
 - **WHEN** a `low` request waits and another `low` session holds a lease
 - **THEN** the steal test runs at k = `k_same`, not k = 0, so a short wait is not stolen
 
+#### Scenario: Levels decide, not classes
+
+- **WHEN** a boosted `low` run holds a lease through a tool wait
+- **THEN** it is protected at the level it runs at: a `normal` request pays `k_same` and a `low` request may not take it
+
 ### Requirement: Borrowed leases return the slot
 
-A stolen lease SHALL be marked `borrowed_from = v`. When v returns: if any engine slot is `FREE` or reclaimable by v's class, v SHALL take it and the borrower keeps its slot; otherwise v SHALL rank first among queued requests of its class and reclaim the borrowed slot at the borrower's next turn boundary, the borrower going cold and re-queued mid-run. The lender's penalty SHALL be capped at one re-prefill plus at most the remainder of one borrower turn.
+A stolen lease SHALL be marked `borrowed_from = v`. When v returns: if any engine slot is `FREE` or reclaimable by v's class, v SHALL take it and the borrower keeps its slot; otherwise v SHALL rank first among queued requests of its class and reclaim the borrowed slot at the borrower's next turn boundary, the borrower going cold and re-queued mid-run. The lender enters the queue only when its own request arrives: a steal SHALL queue nothing on its behalf. The slot goes back only to a lender that is waiting; a borrower in a tool wait or at its run end is at a turn boundary, so it gives the slot up at once, without a park grace. Returning a borrowed slot spends no eviction budget. The lender's penalty SHALL be capped at one re-prefill plus at most the remainder of one borrower turn.
 
 #### Scenario: Lender reclaims at the turn boundary
 
 - **WHEN** v returns with no free slot and the borrower's turn is generating
-- **THEN** v is first in its class queue and takes the slot when that turn ends, the borrower re-queued mid-run and cold
+- **THEN** v is first in its class queue and takes the slot when that turn ends; the borrower's next request queues mid-run and cold
+
+#### Scenario: A stolen session that is still in its tool wait
+
+- **WHEN** a session's `HELD` lease is stolen and its tool has not answered yet
+- **THEN** no queue entry exists for it and no slot is granted on its behalf
 
 ### Requirement: Anti-thrash guards
 
-A session re-admitted after an eviction SHALL be immune from steal for `evict_immunity_s` (600 s); the immunity does not exempt it from `low`/`background` eviction. Each engine SHALL keep an eviction budget of `max_evictions_per_10min` (3) counted over scheduler evictions and steals alike, not applied to `top`; while exhausted, contending requests wait instead of evicting.
+A session re-admitted after an eviction SHALL be immune from steal for `evict_immunity_s` (600 s), counted from the grant that restored it; the immunity does not exempt it from `low`/`background` eviction. Each engine SHALL keep an eviction budget of `max_evictions_per_10min` (3) counted over scheduler evictions and steals alike, not applied to `top`; while exhausted, contending requests wait instead of evicting.
 
 #### Scenario: Budget blocks a fourth eviction
 
@@ -188,7 +208,17 @@ While any `top` turn is `ACTIVE` on the engine, every lower-level session's next
 
 ### Requirement: Low and background admission
 
-`low` and `background` runs SHALL start or resume only while their admission holds, checked at every run start: `low` — B ≤ H, L_short < S/2, L_long(τ) < S/2; `background` — no `normal`-or-higher turn ACTIVE, B ≤ H and both averages < S/4; `H = floor(S/2)`. Cold adds the class stall bound (`background_prefill_max_stall_s`; for `low`, `low_prefill_max_stall_s` unless no `normal`-or-higher turn is ACTIVE). Throttled means no new run and no resumption; current-run turns continue.
+`low` and `background` runs SHALL start or resume only while their admission holds, checked at every run start and at the first request of a run that lost its lease to an eviction or preemption: `low` — B ≤ H, L_short < S/2, L_long(τ) < S/2; `background` — no `normal`-or-higher turn ACTIVE, B ≤ H and both averages < S/4; `H = floor(S/2)`. Cold adds the class stall bound (`background_prefill_max_stall_s`; for `low`, `low_prefill_max_stall_s` unless no `normal`-or-higher turn is ACTIVE). Throttled means no new run and no resumption; turns of a run that kept its lease continue.
+
+#### Scenario: An evicted run resumes through admission
+
+- **WHEN** an evicted `low` session's tool answers while its engine fails low's admission
+- **THEN** the request waits with the admission's stall reason, and once granted the rest of the run continues without further admission
+
+#### Scenario: Low reports the load
+
+- **WHEN** a `low` run is over its load limit, whoever causes the load
+- **THEN** it reports `load_high`; `higher_active` is the reason of `background` blocked by a `normal`-or-higher turn
 
 #### Scenario: Load signals
 
@@ -222,7 +252,12 @@ While any `top` turn is `ACTIVE` on the engine, every lower-level session's next
 
 ### Requirement: KV headroom margin
 
-A `low` or `background` run SHALL be admitted only when its new reservation (cold: context plus max_tokens; warm: expected growth) fits the engine's KV headroom minus the class margin `max(floor, (1 + slack) × Σ expected growth of warm normal-or-higher sessions)`, or every conversation the LRU model would forget is permitted. Headroom is measured from `/cache` as positions − used; the `kv_cache_usage` gauge is not an admission bound. Fallback mode skips the KV rule.
+A `low` or `background` run SHALL be admitted only when its new reservation (cold: context plus max_tokens; warm: expected growth) fits the engine's KV headroom minus the class margin `max(floor, (1 + slack) × Σ expected growth of warm normal-or-higher sessions)`, or every conversation the LRU model would forget is permitted. Headroom is measured from `/cache` as positions − used; the `kv_cache_usage` gauge is not an admission bound. Expected growth is an EWMA of the session's per-turn prompt increase (after the first turn, that turn's completion tokens; a prompt that shrank is not a sample). `X-No-Kv-Guard` waives this rule for the request that carries it and nothing else. Fallback mode skips the KV rule.
+
+#### Scenario: One request's waiver is its own
+
+- **WHEN** an authenticated request with `X-No-Kv-Guard` and another `low` run start wait on the same engine
+- **THEN** only the first skips the KV rule; neither skips the load rule or the cold-prefill cap
 
 #### Scenario: Margin protects warm normal growth
 
@@ -241,12 +276,17 @@ A `low` or `background` run SHALL be admitted only when its new reservation (col
 
 ### Requirement: Eviction conditions, victim and resume
 
-`low` SHALL be evicted on slot contention with a normal-or-higher request; `background` also on compute contention (a normal-or-higher turn ACTIVE and B_act > H). Conditions recheck at the evictee's turn boundary; if cleared, nothing happens. One victim per contending request, lowest class first, at most as many as evictable. A `low` contender never triggers `background`'s eviction. Eviction keeps the cache: a session resumes warm while the warm estimate holds, else cold.
+`low` SHALL be evicted on slot contention with a normal-or-higher request; `background` also on compute contention (a normal-or-higher turn ACTIVE and B_act > H). A victim in a tool wait is at a turn boundary and SHALL be evicted at once; an `ACTIVE` one at the end of its turn, where the conditions are rechecked and, if cleared, nothing happens. A `PARKED` lease the contender may take serves it as a `FREE` slot does: no eviction and no budget spent. One victim per contending request, lowest class first, at most as many as evictable. A `low` contender never triggers `background`'s eviction. Eviction keeps the cache: a session resumes warm while the warm estimate holds, else cold.
 
 #### Scenario: Exactly one victim per contender
 
 - **WHEN** a third normal request arrives to an engine holding two normal and two low sessions on 4 slots
 - **THEN** exactly one low session is evicted at its turn boundary and the other keeps its lease
+
+#### Scenario: A victim in a tool wait goes at once
+
+- **WHEN** the chosen victim is `HELD`
+- **THEN** its slot is `FREE` in the same pass and the contender may lease it without waiting for the victim's next turn
 
 #### Scenario: What slot contention means
 
@@ -285,12 +325,12 @@ A `low` or `background` run SHALL be admitted only when its new reservation (col
 
 ### Requirement: Tool-wait prediction
 
-At a response with tool calls the proxy SHALL predict the wait: timeout = the `X-Tool-Timeout` of the request that produced this response, else `default_tool_timeout_s` (600 s); base = a per-(session, tool) median with ≥3 samples, else the per-tool global median, else `default_short_s`; `T_pred = min(timeout, base)`; T_rem grows with elapsed time (Lindy, `lindy_factor`) capped at the deadline. Completed waits are recorded per session and per tool; disconnects and deadline passes are not.
+At a response with tool calls the proxy SHALL predict the wait: timeout = the `X-Tool-Timeout` of the request that produced this response, else `default_tool_timeout_s` (600 s); base = a per-(session, tool) median with ≥3 samples, else the per-tool global median, else `default_short_s`; `T_pred = min(timeout, base)`; T_rem grows with elapsed time (Lindy, `lindy_factor`) capped at the deadline. A wait ends when the answering request arrives at the proxy, not when it is served. Completed waits are recorded per session and per tool; disconnects, waits interrupted by a new prompt and deadline passes are not.
 
 #### Scenario: Long-tool-prone session raises the base
 
 - **WHEN** a session has any past wait over `long_threshold_s` (120 s) and the timeout reaches it
-- **THEN** base rises to `ratio × timeout`, ratio the session's median observed-over-timeout share of its long waits (0.5 default)
+- **THEN** base rises to `ratio × timeout` when that is above it (the rule never lowers a base), ratio the session's median observed-over-timeout share of its long waits (0.5 default)
 
 #### Scenario: Unknown tool gets the short default
 
@@ -304,16 +344,26 @@ At a response with tool calls the proxy SHALL predict the wait: timeout = the `X
 
 ### Requirement: Prefill gate
 
-Dispatches whose uncached prompt exceeds `prefill_small_tokens` SHALL pass a per-engine gate: one prefill at a time, ordered by rank; blocked while a `top` turn is ACTIVE (unless the prefill is top; during a top tool wait only within its margin rule); for unboosted `low`/`background` only when no normal-or-higher turn is ACTIVE or the stall is under `low_prefill_max_stall_s`. A gated request keeps its slot assignment; after `prefill_gate_max_wait_s` it passes anyway, except under the top rule.
+Dispatches whose uncached prompt exceeds `prefill_small_tokens` SHALL pass a per-engine gate: one prefill at a time, ordered by rank; blocked while a `top` turn is ACTIVE (during a top tool wait only within its margin rule); for unboosted `low`/`background` only when no normal-or-higher turn is ACTIVE or the stall is under `low_prefill_max_stall_s`. A `top` prefill, or one whose decision grants `bypass_prefill_gate`, SHALL never wait at the gate. The gate frees at the first generated output of any kind (text, thinking, tool call), at the turn's end, on an upstream error and on a disconnect. A gated request keeps its slot assignment, so no other request below `top` is given that slot; after `prefill_gate_max_wait_s` it passes anyway, except under the top rule.
 
 #### Scenario: Big prefill serialized
 
 - **WHEN** two cold sessions with 100k prompts are admitted together
 - **THEN** their prefills run one at a time on that engine, ordered by rank
 
+#### Scenario: A non-streaming answer frees the gate
+
+- **WHEN** the prefilling turn answers without streaming, or streams only a tool call, or its client disconnects
+- **THEN** the next large prefill starts in the following pass, not after `prefill_gate_max_wait_s`
+
+#### Scenario: Top does not queue behind a prefill
+
+- **WHEN** a `top` request's large prefill arrives while another prefill runs
+- **THEN** it is dispatched at once
+
 ### Requirement: Low boost when starved
 
-A `low` session SHALL be boosted to `normal` for exactly one run when its last run started more than `low_boost_after_s` (4 h) ago and a run-start request is queued; the clock measures since the last run start, never since queue arrival. The boost is decided at run start, stored on the run, dropped at run end, and resets the clock. A boosted run is still preempted by `top` and ignores `X-Max-Queue-Seconds`. `background` is never boosted. Tenant usage charges the group of the unboosted decision.
+A `low` session SHALL be boosted to `normal` for exactly one run when its last run started more than `low_boost_after_s` (4 h) ago and a run-start request is queued; the clock measures since the last run start, never since queue arrival. The boost is decided at run start, stored on the run, dropped at run end, and resets the clock. A boosted run is still preempted by `top` and ignores `X-Max-Queue-Seconds`. `background` is never boosted. While the run lasts the session is treated as `normal` in ranking, steals, evictions and the load signals. The boost clock survives idle pruning, and a run start that is refused or leaves the queue without a slot does not restart it (for a session that never ran, the first attempt starts it). Tenant usage charges the group of the unboosted decision.
 
 #### Scenario: Starved low gets one normal run
 
@@ -374,7 +424,7 @@ A lease-mode backend SHALL be gated by the lease scheduler alone. Fair-mode elig
 
 ### Requirement: Top waiting bound
 
-While a `top` request waits without a slot, the engine SHALL hold lower-class turns for `throttle_top_for_ms`, renewed each pass while the top request still waits. A `top` request that has waited `top_run_bound_s` SHALL be answered `429`. These two values bound top's own wait; they do not change how `top` takes an ACTIVE slot.
+While a `top` request waits without a slot, the engine SHALL hold lower-class turns for `throttle_top_for_ms`, renewed each pass while the top request still waits. A `top` run start that has waited `top_run_bound_s` without a slot SHALL be answered `429`; a retry starts with a fresh clock, and a run that got its slot is never bounded. These two values bound top's own wait; they do not change how `top` takes an ACTIVE slot.
 
 #### Scenario: Lower turns resume when the top wait ends
 

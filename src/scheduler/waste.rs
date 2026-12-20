@@ -270,8 +270,8 @@ pub struct Waste {
     seen: HashMap<SessionId, (u64, Instant)>,
     /// Warm guess recorded at grant, scored at the next completion.
     guesses: HashMap<SessionId, bool>,
-    /// The warm-guess scorer (accuracy feed only; capacity moves are the warm
-    /// model's business, not this account's).
+    /// The warm-guess scorer: its capacity bounds the cache model's window
+    /// (`registry` carries it over after every completion).
     calib: WarmCalibration,
     /// Cause tags set by scheduler displacements, consumed at the next turn.
     tags: HashMap<SessionId, (Cause, Instant)>,
@@ -507,9 +507,9 @@ impl Waste {
         }
     }
 
-    /// A session was just granted a turn: if it is a watched steal victim
+    /// A session's next request arrived: if it is a watched steal victim
     /// returning before its predicted return, that is one prediction miss.
-    pub fn note_dispatch(&mut self, session: &str, now: Instant) {
+    pub fn note_return(&mut self, session: &str, now: Instant) {
         if let Some(ret) = self.steal_watch.remove(session)
             && now < ret
         {
@@ -582,13 +582,15 @@ impl Waste {
         // what the engine had seen, so a reasoning-truncated history can only
         // under-count — nothing unseen is charged (spec "Seen-prefix is a
         // lower bound").
-        let waste_tokens = prev_prompt.saturating_sub(hit);
+        let waste_tokens = prev_prompt.min(f.prompt).saturating_sub(hit);
         if waste_tokens == 0 {
             return None;
         }
         let waste_secs = f
             .prompt_secs
-            .map(|ps| ps * waste_tokens as f64 / f.prompt.max(1) as f64)
+            // The measured seconds bought the tokens actually processed, not the
+            // cached part of the prompt.
+            .map(|ps| ps * waste_tokens as f64 / f.prompt.saturating_sub(hit).max(1) as f64)
             .unwrap_or(0.0);
         let cause = match self.tags.remove(f.session) {
             Some((c, at)) if f.now.saturating_duration_since(at) <= horizon => c,
@@ -625,6 +627,16 @@ impl Waste {
         } else {
             0.0
         }
+    }
+
+    /// The warm calibration: scored here, read by the cache model.
+    pub fn calib(&self) -> &WarmCalibration {
+        &self.calib
+    }
+
+    /// The warm calibration, to feed it the measured ceiling and cache hits.
+    pub fn calib_mut(&mut self) -> &mut WarmCalibration {
+        &mut self.calib
     }
 
     /// Warm-guess accuracy so far (`None` until anything was scored).
@@ -880,6 +892,8 @@ mod tests {
             max_queue_s: None,
             reclaim: false,
             uncached_tokens: 0,
+            reserve_tokens: 0,
+            no_kv_guard: false,
             bypass_prefill_gate: false,
             boosted: false,
         }
@@ -925,7 +939,7 @@ mod tests {
             ))
             .expect("waste charged");
         assert_eq!(note.waste_tokens, 30_000);
-        assert!((note.waste_secs - 46.0 * 30_000.0 / 61_000.0).abs() < 1e-6);
+        assert!((note.waste_secs - 46.0 * 30_000.0 / 31_000.0).abs() < 1e-6);
         assert_eq!(note.cause, Cause::Lru, "no scheduler action: engine pressure");
         // A full hit re-reads nothing: no waste.
         assert!(w
@@ -979,7 +993,7 @@ mod tests {
             ))
             .expect("fallback charges");
         assert_eq!(note.waste_tokens, 30_000);
-        assert!((note.waste_secs - 30.0 * 30_000.0 / 60_000.0).abs() < 1e-9);
+        assert!((note.waste_secs - 30.0).abs() < 1e-9, "every processed token was a re-read");
     }
 
     #[test]
@@ -995,7 +1009,7 @@ mod tests {
         // learn about.
         w.observe_turn(&facts(t0, "s", 60_000, Some(60_000), Some(10.0)));
         // Turn 2 (reasoning truncated): 50k prompt, estimated 40k cached →
-        // E = 60k − 40k = 20k — all inside what the engine definitely saw.
+        // waste = min(60k, 50k) − 40k = 10k: what was cut off cannot be re-read.
         let note = w
             .observe_turn(&facts(
                 t0 + Duration::from_secs(20),
@@ -1010,7 +1024,7 @@ mod tests {
             "E can never exceed the previous prompt: {}",
             note.waste_tokens
         );
-        assert_eq!(note.waste_tokens, 20_000);
+        assert_eq!(note.waste_tokens, 10_000);
     }
 
     #[test]
@@ -1143,10 +1157,10 @@ mod tests {
         assert!(w.window(now, (ENGINE, Comp::CauseSteal), 15) > 0.0);
         assert!(w.window(now, (ENGINE, Comp::CauseLru), 15) < 1e-9);
         // The victim returns before its predicted return: one prediction miss.
-        w.note_dispatch("s", t0 + Duration::from_secs(10));
+        w.note_return("s", t0 + Duration::from_secs(10));
         // A late return is not a miss.
         w.note_steal("t", Some(t0 + Duration::from_secs(50)));
-        w.note_dispatch("t", t0 + Duration::from_secs(60));
+        w.note_return("t", t0 + Duration::from_secs(60));
         let out = w.export(4, now);
         let find = |fam: &str| -> f64 {
             out.iter()
