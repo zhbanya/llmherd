@@ -88,6 +88,18 @@ Entries before the rename keep the names that were current at the time.
 
 ### Changed
 
+- **The dev-flow playbook now matches this machine.** The live-walk instance
+  binds to the LAN with the test dashboard password (without one, `/ui`
+  answers a bare 404 that reads like a routing bug); the health probe and the
+  walk pick a free port at run time instead of fighting over fixed ones; the
+  visual pass uses the installed python playwright with the post-Primer dark
+  proof; a fresh worktree's cold-build cost in `flow check` is stated up
+  front; release guidance is corrected (`## Unreleased` merge-unreleased,
+  full-SHA CI wait, sync with master before Release?); the Jira stage map now
+  advances an OLM issue one hop at a time out of To Do; and the playbook
+  documents the standing shell/git gotchas (`pkill` self-kill, the shared
+  stash list, blanket `--no-verify`, the `cargo test` no-match false green).
+
 - **The Reviews page is one column.** The list spans the page; picking a
   review replaces it with the review at full width under **← Back to
   reviews**, the selection survives Back, and `#reviews/<id>` opens a review
