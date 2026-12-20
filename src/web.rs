@@ -262,6 +262,7 @@ pub fn router_with_state(auth: Arc<AuthState>) -> Router<Arc<AppState>> {
             axum::routing::delete(delete_model_rule),
         )
         .route("/models/toggle", post(toggle_model))
+        .route("/models/priority", axum::routing::put(set_model_priority))
         .route(
             "/keys/{id}",
             axum::routing::patch(patch_key).delete(delete_key),
@@ -1706,6 +1707,8 @@ struct RuleView {
 struct ModelPolicyView {
     mode: Mode,
     rules: Vec<RuleView>,
+    /// The scheduling preference per model (model → backend → tier).
+    priorities: std::collections::BTreeMap<String, std::collections::BTreeMap<String, u8>>,
 }
 
 async fn get_models(State(state): State<Arc<AppState>>) -> Json<ModelPolicyView> {
@@ -1740,6 +1743,7 @@ async fn get_models(State(state): State<Arc<AppState>>) -> Json<ModelPolicyView>
     Json(ModelPolicyView {
         mode: policy.mode,
         rules,
+        priorities: policy.priorities.clone(),
     })
 }
 
@@ -1823,6 +1827,31 @@ async fn toggle_model(
         "web: model '{}' {}",
         body.model,
         if body.served { "served" } else { "hidden" }
+    );
+    ok()
+}
+
+#[derive(Deserialize)]
+struct PriorityBody {
+    model: String,
+    backend: String,
+    /// `null` clears the entry: the backend returns to the default tier.
+    priority: Option<u8>,
+}
+
+async fn set_model_priority(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PriorityBody>,
+) -> ApiResult<serde_json::Value> {
+    state
+        .model_policy
+        .lock_or_recover()
+        .set_priority(&body.model, &body.backend, body.priority)?;
+    info!(
+        "web: model '{}' priority on {}: {}",
+        body.model,
+        body.backend,
+        body.priority.map_or("cleared".to_string(), |p| p.to_string())
     );
     ok()
 }
@@ -3997,6 +4026,58 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(res.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn models_priority_endpoint_round_trip() {
+        let state = test_state();
+        let url = state.backends.lock_or_recover()[0].url.clone();
+        let base = serve(state.clone()).await;
+        let c = http();
+        let send = |body: serde_json::Value| {
+            c.request(reqwest::Method::PUT, format!("{base}/ui/api/models/priority"))
+                .basic_auth("admin", Some("pw"))
+                .header("X-Llmherd-UI", "1")
+                .json(&body)
+                .send()
+        };
+
+        let res = send(json!({ "model": "llama3", "backend": url, "priority": 2 }))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let pol: serde_json::Value = c
+            .get(format!("{base}/ui/api/models"))
+            .basic_auth("admin", Some("pw"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pol["priorities"]["llama3"][&url], 2);
+
+        // Clearing the only entry removes the row.
+        let res = send(json!({ "model": "llama3", "backend": url, "priority": null }))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let pol: serde_json::Value = c
+            .get(format!("{base}/ui/api/models"))
+            .basic_auth("admin", Some("pw"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(pol["priorities"].get("llama3").is_none());
+
+        // An empty backend is refused.
+        let res = send(json!({ "model": "llama3", "backend": "", "priority": 1 }))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

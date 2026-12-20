@@ -113,6 +113,11 @@ pub struct Policy {
     pub mode: Mode,
     #[serde(default, deserialize_with = "de_rules")]
     pub rules: Vec<Rule>,
+    /// Scheduling preference per model: listed model name → backend URL → tier
+    /// (1 is preferred). A backend with no entry ties at tier 1 \u2014 the engine keeps
+    /// today's choice unless a rule narrows it (see the dispatcher).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub priorities: std::collections::BTreeMap<String, std::collections::BTreeMap<String, u8>>,
 }
 
 impl Policy {
@@ -310,6 +315,35 @@ impl ModelPolicyStore {
         self.commit(next)
     }
 
+    /// Set (or clear, with `None`) one backend's tier for one model. A tier of
+    /// 0 reads as 1; clearing the last entry removes the model's row.
+    pub fn set_priority(
+        &mut self,
+        model: &str,
+        backend: &str,
+        tier: Option<u8>,
+    ) -> Result<(), StoreError> {
+        let model = model.trim();
+        let backend = backend.trim();
+        if model.is_empty() || backend.is_empty() {
+            return Err(StoreError::Invalid("model and backend are required".into()));
+        }
+        let mut next = (*self.policy).clone();
+        let entry = next.priorities.entry(model.to_string()).or_default();
+        match tier {
+            Some(t) => {
+                entry.insert(backend.to_string(), t.max(1));
+            }
+            None => {
+                entry.remove(backend);
+                if entry.is_empty() {
+                    next.priorities.remove(model);
+                }
+            }
+        }
+        self.commit(next)
+    }
+
     /// Persist `next`, then make it the live policy.
     fn commit(&mut self, next: Policy) -> Result<(), StoreError> {
         if next == *self.policy {
@@ -454,6 +488,45 @@ mod tests {
         assert!(!s.snapshot().served("legacy-x", A));
         assert!(dir.join("models.yaml").exists());
         assert!(dir.join("models.json.bak").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Glob rules serve without a priority section: an old file loads unchanged,
+    /// and the store round-trips tiers (0 reads as 1; clearing the last backend
+    /// removes the model's row).
+    #[test]
+    fn priorities_round_trip_and_old_files() {
+        let mut s = ModelPolicyStore::in_memory();
+        assert!(s.snapshot().priorities.is_empty());
+        s.set_priority("llama3", A, Some(3)).unwrap();
+        assert_eq!(s.snapshot().priorities["llama3"][A], 3);
+        assert!(s.set_priority("llama3", "", Some(1)).is_err());
+        s.set_priority("llama3", B, Some(0)).unwrap();
+        assert_eq!(s.snapshot().priorities["llama3"][B], 1, "a zero tier reads as 1");
+        s.set_priority("llama3", A, None).unwrap();
+        assert_eq!(s.snapshot().priorities["llama3"].len(), 1);
+        s.set_priority("llama3", B, None).unwrap();
+        assert!(s.snapshot().priorities.is_empty(), "the row leaves when empty");
+
+        let dir = std::env::temp_dir().join(format!("omq-prio-{}", random_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("models.yaml");
+        // An old hand-written file (no priorities section) still loads, and a
+        // written tier persists through the store's own file.
+        fs::write(&path, "mode: deny\nrules:\n  - secret*\n").unwrap();
+        let mut s = ModelPolicyStore::load(&path).unwrap();
+        assert!(s.snapshot().priorities.is_empty());
+        s.set_priority("gemma3", A, Some(4)).unwrap();
+        let s = ModelPolicyStore::load(&path).unwrap();
+        assert_eq!(s.snapshot().priorities["gemma3"][A], 4);
+        // Hand-written priorities parse too.
+        fs::write(
+            &path,
+            "mode: deny\npriorities:\n  gemma3:\n    http://b:2: 5\n",
+        )
+        .unwrap();
+        let s = ModelPolicyStore::load(&path).unwrap();
+        assert_eq!(s.snapshot().priorities["gemma3"][B], 5);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

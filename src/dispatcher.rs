@@ -3306,6 +3306,22 @@ fn policy_allows(
     !matched && policy.served(requested, url)
 }
 
+/// The operator's preference tier for serving `requested` on this backend:
+/// the stored value under any listed name the request matches (missing = 1,
+/// so an unranked model is served as before). See `ModelPolicyStore::set_priority`.
+fn priority_tier(policy: &crate::model_policy::Policy, requested: &str, b: &BackendStatus) -> u8 {
+    if policy.priorities.is_empty() {
+        return 1;
+    }
+    b.available_models
+        .iter()
+        .filter(|m| name_matches_listed(requested, m))
+        .filter_map(|m| policy.priorities.get(m).and_then(|p| p.get(&b.url)))
+        .min()
+        .copied()
+        .unwrap_or(1)
+}
+
 /// True when the requested model is resident on this backend per its latest
 /// probe: either in `loaded_models` (Ollama `/api/ps`, LM Studio loaded
 /// instance keys/ids) or — for LM Studio — a native-list entry with loaded
@@ -4641,6 +4657,27 @@ pub async fn run_worker(state: Arc<AppState>) {
                             eligible_indices.retain(|&i| {
                                 pins.iter().any(|p| pin_url_matches(p, &backends[i].url))
                             });
+                        }
+
+                        // The per-model operator preference first (Models tab):
+                        // keep only the lowest tier among the backends that can
+                        // serve right now — offline or full backends already left
+                        // the eligible set, so a busy tier-1 box drops the request
+                        // to tier 2. Unranked backends tie at tier 1; the
+                        // load-aware layer below chooses within the kept tier.
+                        if let Some(ref model) = task_ref.requested_model
+                            && !eligible_indices.is_empty()
+                        {
+                            let tier_of = |&i: &usize| priority_tier(&policy, model, &backends[i]);
+                            let min_tier = eligible_indices.iter().map(tier_of).min().unwrap_or(1);
+                            let before = eligible_indices.len();
+                            eligible_indices.retain(|&i| tier_of(&i) == min_tier);
+                            if eligible_indices.len() < before {
+                                debug!(
+                                    "model '{}' preference: keeping tier {min_tier} of {before} eligible backend(s)",
+                                    model
+                                );
+                            }
                         }
 
                         // Model-load-aware selection among eligible backends (see model_loaded_on):
@@ -8056,6 +8093,63 @@ mod tests {
         let chats0 = calls0.lock_or_recover().iter().filter(|(p, _)| p == "/api/chat").count();
         let chats1 = calls1.lock_or_recover().iter().filter(|(p, _)| p == "/api/chat").count();
         assert_eq!((chats0, chats1), (0, 1));
+    }
+
+    /// The per-model priority tier steers the choice: the tier-1 backend gets
+    /// the request while it has a slot; while it is full the tier-2 backend
+    /// answers (preference, not waiting).
+    #[tokio::test]
+    async fn backend_priority_prefers_and_drops_tiers() {
+        let (url0, calls0) = spawn_recording_backend().await;
+        let (url1, calls1) = spawn_recording_backend().await;
+        let state = new_test_state(vec![url0.clone(), url1.clone()]);
+        {
+            let mut backends = state.backends.lock_or_recover();
+            for b in backends.iter_mut() {
+                b.is_online = true;
+                b.api_type = BackendApiType::Ollama;
+                b.available_models = Arc::new(set(&["llama3"]));
+            }
+        }
+        state
+            .model_policy
+            .lock_or_recover()
+            .set_priority("llama3", &url0, Some(1))
+            .unwrap();
+        state
+            .model_policy
+            .lock_or_recover()
+            .set_priority("llama3", &url1, Some(2))
+            .unwrap();
+
+        // Both free: the tier-1 backend answers.
+        let _rx = enqueue_llama_chat(&state, HeaderMap::new());
+        let worker = tokio::spawn(run_worker(state.clone()));
+        let picked = wait_for_picked_backend(&state)
+            .await
+            .expect("no backend picked up the request within 10s");
+        assert_eq!(picked, 0);
+        wait_for_completion(&state, picked).await;
+
+        // The tier-1 box is now full: the tier-2 backend answers instead of
+        // the request waiting for tier 1.
+        state.backends.lock_or_recover()[0].active_requests = 1;
+        let _rx = enqueue_llama_chat(&state, HeaderMap::new());
+        let mut chats1 = 0;
+        for _ in 0..200 {
+            chats1 = calls1.lock_or_recover().iter().filter(|(p, _)| p == "/api/chat").count();
+            if chats1 > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(chats1, 1, "the tier-2 backend served the request");
+        assert_eq!(
+            calls0.lock_or_recover().iter().filter(|(p, _)| p == "/api/chat").count(),
+            1,
+            "the full tier-1 backend took nothing more"
+        );
+        worker.abort();
     }
 
     /// Hidden models are left out of the merged listing.
