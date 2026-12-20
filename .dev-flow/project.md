@@ -17,37 +17,37 @@ site = dmarchevsky.atlassian.net
 cloudId = dcb9e8c8-b86a-4826-a000-acea77076734
 project = OLM
 issueTypes = Bug, Task, Feature, Issue, PR, Story
-status.Bug.plan = Plan, To Do
+status.Bug.plan = Plan
 status.Bug.implement = Implement
 status.Bug.pre-release = Verify
 status.Bug.release = Release
 status.Bug.done = Done
 status.Bug.dropped = Dropped
-status.Task.plan = Plan, To Do
+status.Task.plan = Plan
 status.Task.implement = Implement
 status.Task.pre-release = Verify
 status.Task.release = Release
 status.Task.done = Done
 status.Task.dropped = Dropped
-status.Feature.plan = Plan, To Do
+status.Feature.plan = Plan
 status.Feature.implement = Implement
 status.Feature.pre-release = Verify
 status.Feature.release = Release
 status.Feature.done = Done
 status.Feature.dropped = Dropped
-status.Issue.plan = Plan, To Do
+status.Issue.plan = Plan
 status.Issue.implement = Implement
 status.Issue.pre-release = Verify
 status.Issue.release = Release
 status.Issue.done = Done
 status.Issue.dropped = Dropped
-status.PR.plan = Plan, To Do
+status.PR.plan = Plan
 status.PR.implement = Implement
 status.PR.pre-release = Verify
 status.PR.release = Release
 status.PR.done = Done
 status.PR.dropped = Dropped
-status.Story.plan = Plan, To Do
+status.Story.plan = Plan
 status.Story.implement = Implement
 status.Story.pre-release = Verify
 status.Story.release = Release
@@ -63,6 +63,14 @@ specs = openspec
 ```
 
 - [ ] (ui) rendered mockups attached for every changed screen
+
+Any change to a `src/web` screen or the dashboard is a UI flow: start it with `flow start <slug> --ui` so Approve? demands mockups from the start (retrofitting `--ui` later is a restart).
+
+OpenSpec delta rules `flow spec check` enforces: a requirement name may appear in only ONE delta block per change — after a RENAMED block do not repeat a MODIFIED or REMOVED block of the same name; REMOVED blocks are names-only plus **Reason** and **Migration**; every requirement text stays ≤500 chars (put detail in its scenarios); a flow-verify step for a name two capabilities share writes it `<capability>/<name>`.
+
+flow-verify `test:` steps name a Rust test by its bare function name — the module-qualified path (`module::tests::name`) is refused.
+
+The OLM Jira workflow allows only one-hop forward moves (To Do → Plan → Implement → Verify → Release; Done and Dropped from anywhere), so the `flow-jira` map above advances one stage at a time: `plan` names `Plan` only. Leaving issues in To Do makes every later stage move fail with "no transition leads to Implement".
 
 ## implement
 
