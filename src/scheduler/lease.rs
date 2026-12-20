@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::scheduler::config::SchedulerSettings;
 use crate::scheduler::engine::{Class, Engine, LeaseState, SessionId};
+use crate::scheduler::policy::{self, Capability};
 
 /// Park grace for a class: how long a parked lease is reserved for its
 /// holder's return. `top` reserves `top_park_s`; `low`/`background` park
@@ -27,6 +28,23 @@ pub fn park_grace_s(settings: &SchedulerSettings, class: Class) -> u64 {
 }
 
 /// The session's class, `Normal` for a session the engine has not filed yet.
+/// The level a slot's holder protects it at.
+pub fn slot_level(engine: &Engine, slot: &crate::scheduler::engine::Slot) -> i32 {
+    engine.decision_level(slot.session.as_deref().unwrap_or_default())
+}
+
+/// Whether a request at `level` may take this `PARKED` lease: past its grace,
+/// or within grace of a strictly lower LEVEL.
+pub fn parked_takeable(
+    engine: &Engine,
+    slot: &crate::scheduler::engine::Slot,
+    level: i32,
+    now: Instant,
+) -> bool {
+    slot.state == LeaseState::Parked
+        && (slot.hard_deadline.is_none_or(|d| d <= now) || slot_level(engine, slot) < level)
+}
+
 fn class_of(engine: &Engine, session: &str) -> Class {
     engine
         .sessions
@@ -53,6 +71,15 @@ pub fn dispatch_turn(engine: &mut Engine, slot: usize, session: &str, now: Insta
     for idx in orphans {
         release_slot(engine, idx, now);
     }
+    // Whoever held this slot before holds no lease any more.
+    clear_holder(engine, slot, session);
+    // A lender that got a slot has its capacity back: the borrow is settled.
+    for s in engine.slots.iter_mut() {
+        if s.index != slot && s.borrowed_from.as_deref() == Some(session) {
+            s.borrowed_from = None;
+            s.reclaim_marked = false;
+        }
+    }
     let ctx = engine
         .sessions
         .get(session)
@@ -60,6 +87,10 @@ pub fn dispatch_turn(engine: &mut Engine, slot: usize, session: &str, now: Insta
         .unwrap_or(0);
     {
         let s = &mut engine.slots[slot];
+        // The borrower's own next turn keeps the borrow; a new holder ends it.
+        if s.session.as_deref() != Some(session) {
+            s.borrowed_from = None;
+        }
         s.state = LeaseState::Active;
         s.session = Some(session.to_string());
         s.state_since = Some(now);
@@ -68,7 +99,6 @@ pub fn dispatch_turn(engine: &mut Engine, slot: usize, session: &str, now: Insta
         s.hard_deadline = None;
         s.resident = Some(session.to_string());
         s.ctx_tokens = ctx;
-        s.borrowed_from = None;
         s.evict_marked = false;
         s.preempt_marked = false;
         s.reclaim_marked = false;
@@ -80,6 +110,20 @@ pub fn dispatch_turn(engine: &mut Engine, slot: usize, session: &str, now: Insta
         sess.slot = Some(slot);
     }
     engine.note_lease_change(now);
+}
+
+/// Drop the `slot` pointer of a session whose lease on `slot` ends because
+/// `next` takes it over (or nobody does, `""`).
+fn clear_holder(engine: &mut Engine, slot: usize, next: &str) {
+    let Some(prev) = engine.slots[slot].session.clone() else {
+        return;
+    };
+    if prev != next
+        && let Some(sess) = engine.sessions.get_mut(&prev)
+        && sess.slot == Some(slot)
+    {
+        sess.slot = None;
+    }
 }
 
 /// A turn of the holder ended with tool calls: the lease becomes `HELD`.
@@ -133,8 +177,14 @@ pub fn park(engine: &mut Engine, slot: usize, now: Instant) {
     engine.note_lease_change(now);
 }
 
-/// The holder's run ended (a response with no tool calls): its lease parks.
+/// The holder's run ended (a response with no tool calls): its lease parks. A
+/// borrowed slot whose lender waits for it goes back instead — the run end is
+/// the borrower's turn boundary, and a park grace would hold the lender out.
 pub fn end_run(engine: &mut Engine, slot: usize, now: Instant) {
+    if engine.slots[slot].reclaim_marked {
+        release_slot(engine, slot, now);
+        return;
+    }
     park(engine, slot, now);
 }
 
@@ -197,6 +247,7 @@ pub fn expire_stale_runs(engine: &mut Engine, now: Instant) -> Vec<usize> {
 /// Release a slot to `FREE`. The holder's KV stays resident (`resident`) until
 /// another session leases the slot or the warm estimate marks it cold.
 pub fn release_slot(engine: &mut Engine, slot: usize, now: Instant) {
+    clear_holder(engine, slot, "");
     {
         let s = &mut engine.slots[slot];
         s.resident = s.session.clone();
@@ -299,27 +350,27 @@ pub enum StealBlock {
 }
 
 /// The steal factor `k` for `requester` taking a hold of `victim`, `None` when
-/// the pair may never steal. `k_same` within a class (so a `low` request
-/// stealing a `low` hold pays the same `k_same` as any same-class edge),
-/// `k_high` for `high` over `normal`, and k = 0 only for a strictly higher
-/// class taking a `low`/`background` hold. The same-class arm runs first: k = 0
-/// is the higher-class discount, never a same-class one. `top` takes HELD
-/// leases through `top.rs` instead.
-pub fn steal_k(settings: &SchedulerSettings, requester: Class, victim: Class) -> Option<u64> {
-    if requester == Class::Background || victim == Class::Top || victim.level() > requester.level()
+/// the pair may never steal. Runs compare by policy LEVEL and the `steal_held`
+/// grant, never by bare class (spec "Pluggable priority policy"): the run's own
+/// `steal_k` (`k_same`) against an equal level, `k_high` against a lower one,
+/// and k = 0 against a lower level that yields (`low`/`background`). `top`
+/// leases are never stolen; `top` itself takes HELD leases through `top.rs`.
+pub fn steal_k(engine: &Engine, requester: &str, victim: &str) -> Option<u64> {
+    if !policy::capabilities_of(engine, requester).has(Capability::StealHeld)
+        || policy::is_top_work(engine, victim)
     {
         return None;
     }
-    if requester == victim {
-        return Some(settings.k_same as u64);
+    let (r, v) = (engine.decision_level(requester), engine.decision_level(victim));
+    match v.cmp(&r) {
+        std::cmp::Ordering::Greater => None,
+        std::cmp::Ordering::Equal => Some(
+            policy::decision_of(engine, requester)
+                .map_or(engine.settings.k_same as u64, |d| d.steal_k),
+        ),
+        std::cmp::Ordering::Less if engine.effective_class(victim).is_yielding() => Some(0),
+        std::cmp::Ordering::Less => Some(engine.settings.k_high as u64),
     }
-    if victim == Class::Low || victim == Class::Background {
-        return Some(0);
-    }
-    if requester == Class::High && victim == Class::Normal {
-        return Some(settings.k_high as u64);
-    }
-    Some(settings.k_same as u64)
 }
 
 /// The steal test: a request may take session v's `HELD` lease only when
@@ -338,12 +389,10 @@ pub fn steal_test(
         return Err(StealBlock::ClassBar);
     }
     let victim = slot.session.clone().unwrap_or_default();
-    let v_class = class_of(engine, &victim);
-    let r_class = class_of(engine, requester);
-    if r_class == Class::Background {
+    if !policy::capabilities_of(engine, requester).has(Capability::StealHeld) {
         return Err(StealBlock::BackgroundNever);
     }
-    let k = steal_k(&engine.settings, r_class, v_class).ok_or(StealBlock::ClassBar)?;
+    let k = steal_k(engine, requester, &victim).ok_or(StealBlock::ClassBar)?;
     // Value first: a hold that is not worth stealing reads `slot_held_for_return`.
     let t_rem = t_rem(engine, victim_slot, now).unwrap_or(0.0);
     let ctx = engine
@@ -355,7 +404,7 @@ pub fn steal_test(
     if t_rem < need {
         return Err(StealBlock::TooShort);
     }
-    if r_class != Class::Top && !engine.eviction_budget_left(now) {
+    if !policy::is_top_work(engine, requester) && !engine.eviction_budget_left(now) {
         return Err(StealBlock::Budget);
     }
     if engine
@@ -371,8 +420,9 @@ pub fn steal_test(
 
 /// Take a `HELD` lease after the steal test passes: the requester becomes the
 /// holder, the slot is marked `borrowed_from = victim`, and a non-top steal
-/// spends one eviction-budget unit. Returns the victim session — the caller
-/// re-queues it mid-run.
+/// spends one eviction-budget unit. Returns the victim session. It is NOT
+/// queued here: it is still in its tool wait, and it enters the queue when its
+/// own request arrives (a placeholder could be granted a slot nobody uses).
 pub fn steal_lease(
     engine: &mut Engine,
     requester: &str,
@@ -384,52 +434,52 @@ pub fn steal_lease(
         .session
         .clone()
         .unwrap_or_default();
-    let requester_class = class_of(engine, requester);
+    let exempt = policy::is_top_work(engine, requester);
     steal_test(engine, requester, victim_slot, now, stall)?;
     dispatch_turn(engine, victim_slot, requester, now);
     engine.slots[victim_slot].borrowed_from = Some(victim.clone());
-    if let Some(v) = engine.sessions.get_mut(&victim) {
-        v.slot = None;
-    }
-    if requester_class != Class::Top {
+    if !exempt {
         engine.spend_eviction(now);
     }
     Ok(victim)
 }
 
-/// Where a lender's slot came back to (spec "Borrowed leases return the slot").
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LenderReturn {
-    /// Path 1: a `FREE` slot existed — the lender took it, the borrower keeps
-    /// its borrowed slot (the borrow is settled).
-    FreeSlot(usize),
-    /// Path 2: no free slot — the borrower's slot was marked and the lender
-    /// ranks first in its class queue; the reclaim fires at the borrower's
-    /// next turn boundary.
-    ReclaimAtBoundary(usize),
+/// The slot `lender`'s lease was stolen from under, while the borrower still
+/// holds it (`ACTIVE` or `HELD`).
+pub fn borrowed_slot(engine: &Engine, lender: &str) -> Option<usize> {
+    engine
+        .slots
+        .iter()
+        .find(|s| s.borrowed_from.as_deref() == Some(lender) && s.state.is_busy())
+        .map(|s| s.index)
 }
 
-/// The lender `lender` is back after its lease was stolen. Returns how it got
-/// its capacity back, or `None` when it never borrowed (no slot carries
-/// `borrowed_from = lender`).
-pub fn lender_returns(engine: &mut Engine, lender: &str, now: Instant) -> Option<LenderReturn> {
-    let borrowed = engine
-        .slots
-        .iter()
-        .find(|s| s.borrowed_from.as_deref() == Some(lender) && s.state != LeaseState::Free)
-        .map(|s| s.index)?;
-    if let Some(free) = engine
-        .slots
-        .iter()
-        .find(|s| s.state == LeaseState::Free)
-        .map(|s| s.index)
-    {
-        engine.slots[borrowed].borrowed_from = None;
-        dispatch_turn(engine, free, lender, now);
-        return Some(LenderReturn::FreeSlot(free));
+/// Re-decide the reclaim marks for this pass (spec "Borrowed leases return the
+/// slot"): a lender waiting in the queue marks the slot it lent, and gets it at
+/// the borrower's next turn boundary. A lender that left the queue marks
+/// nothing, so a borrower never loses its slot for nobody.
+pub fn mark_reclaims(engine: &mut Engine) {
+    for s in engine.slots.iter_mut() {
+        s.reclaim_marked = false;
     }
-    engine.slots[borrowed].reclaim_marked = true;
-    Some(LenderReturn::ReclaimAtBoundary(borrowed))
+    let lenders: Vec<SessionId> = engine
+        .queue
+        .iter()
+        .filter(|q| q.reclaim)
+        .map(|q| q.session.clone())
+        .collect();
+    for lender in lenders {
+        if let Some(idx) = borrowed_slot(engine, &lender) {
+            engine.slots[idx].reclaim_marked = true;
+        }
+    }
+}
+
+/// Give a borrowed slot back at the borrower's turn boundary: the borrower
+/// loses the lease (it goes cold and queues mid-run with its next request) and
+/// the slot is `FREE` for the lender, which ranks first in its class.
+pub fn release_borrower(engine: &mut Engine, slot: usize, now: Instant) {
+    release_slot(engine, slot, now);
 }
 
 /// What a turn-boundary mark did when it took effect.
@@ -438,8 +488,8 @@ pub enum MarkEffect {
     /// The evicted session: the caller re-queues it (cold resume is decided
     /// by the warm estimate in `admit.rs`, slice 6).
     Evicted(SessionId),
-    /// The borrowed slot went back to its lender; the caller re-queues the
-    /// borrower mid-run and cold.
+    /// The borrower gave the borrowed slot back; the next pass grants it to the
+    /// lender, which ranks first in its class.
     Reclaimed {
         slot: usize,
         lender: SessionId,
@@ -459,27 +509,16 @@ pub fn apply_turn_marks(engine: &mut Engine, slot: usize, now: Instant) -> Vec<M
     {
         let s = &engine.slots[slot];
         if s.reclaim_marked {
-            let lender = s.borrowed_from.clone();
-            let borrower = s.session.clone();
-            if let (Some(lender), Some(borrower)) = (lender, borrower) {
-                let lender_here = engine.sessions.contains_key(&lender);
-                if lender_here {
-                    effects.push(MarkEffect::Reclaimed {
-                        slot,
-                        borrower: borrower.clone(),
-                        lender: lender.clone(),
-                    });
-                    if let Some(b) = engine.sessions.get_mut(&borrower) {
-                        b.slot = None;
-                        b.state = crate::scheduler::engine::SessionState::Queued;
-                    }
-                    engine.slots[slot].reclaim_marked = false;
-                    dispatch_turn(engine, slot, &lender, now);
-                    return effects;
-                }
-                engine.slots[slot].reclaim_marked = false;
-                engine.slots[slot].borrowed_from = None;
+            if let (Some(lender), Some(borrower)) = (s.borrowed_from.clone(), s.session.clone()) {
+                release_borrower(engine, slot, now);
+                effects.push(MarkEffect::Reclaimed {
+                    slot,
+                    lender,
+                    borrower,
+                });
+                return effects;
             }
+            engine.slots[slot].reclaim_marked = false;
         }
     }
     let (evict, preempt) = {
@@ -489,24 +528,14 @@ pub fn apply_turn_marks(engine: &mut Engine, slot: usize, now: Instant) -> Vec<M
     if evict {
         let holder = engine.slots[slot].session.clone();
         if let Some(h) = holder {
-            let class = class_of(engine, &h);
-            if class != Class::Top {
-                engine.spend_eviction(now);
-            }
-            if let Some(sess) = engine.sessions.get_mut(&h) {
-                sess.slot = None;
-                sess.evicted_at = Some(now);
-            }
-            release_slot(engine, slot, now);
+            evict_now(engine, slot, &h, now);
             effects.push(MarkEffect::Evicted(h));
         }
     }
     if preempt && engine.slots[slot].state != LeaseState::Free {
         let holder = engine.slots[slot].session.clone();
         if let Some(h) = holder {
-            if let Some(sess) = engine.sessions.get_mut(&h) {
-                sess.slot = None;
-            }
+            note_evicted(engine, &h, now);
             release_slot(engine, slot, now);
             effects.push(MarkEffect::Preempted(h));
         }
@@ -514,12 +543,22 @@ pub fn apply_turn_marks(engine: &mut Engine, slot: usize, now: Instant) -> Vec<M
     effects
 }
 
-/// An eviction just happened to `session`: stamp `evicted_at`. Its immunity
-/// starts only on re-admission ([`note_readmitted`]) — before that it is not
-/// a steal target anyway.
+/// Evict `session` from `slot` now (its turn boundary): spend the budget, stamp
+/// the session and free the slot. The cache stays resident.
+pub fn evict_now(engine: &mut Engine, slot: usize, session: &str, now: Instant) {
+    engine.spend_eviction(now);
+    note_evicted(engine, session, now);
+    release_slot(engine, slot, now);
+}
+
+/// `session` just lost its lease to an eviction or a preemption: stamp
+/// `evicted_at` and make its next grant a resumption. Its immunity starts only
+/// on re-admission ([`note_readmitted`]) — before that it is not a steal target
+/// anyway.
 pub fn note_evicted(engine: &mut Engine, session: &str, now: Instant) {
     if let Some(s) = engine.sessions.get_mut(session) {
         s.evicted_at = Some(now);
+        s.resume_pending = true;
     }
 }
 
@@ -529,6 +568,7 @@ pub fn note_evicted(engine: &mut Engine, session: &str, now: Instant) {
 pub fn note_readmitted(engine: &mut Engine, session: &str, now: Instant) {
     let immunity = engine.settings.evict_immunity_s;
     if let Some(s) = engine.sessions.get_mut(session) {
+        s.resume_pending = false;
         s.immune_until = Some(now + Duration::from_secs(immunity));
     }
 }
@@ -629,10 +669,13 @@ pub fn find_slot(
     if engine.slots.is_empty() {
         return Err(BlockInfo::new(FindingBlock::NoSlot));
     }
-    let r_class = class_of(engine, requester);
-    // A slot reserved for a waiting `top` request is out of every other reach.
+    // A slot reserved for a waiting `top` request is out of every other reach,
+    // and so is one a gate-blocked request already holds its place on.
+    let is_top = policy::is_top_work(engine, requester);
     let reserved = |s: &crate::scheduler::engine::Slot| {
-        s.top_reserved && !crate::scheduler::policy::is_top_work(engine, requester)
+        !is_top
+            && (s.top_reserved
+                || s.gate_held_for.as_deref().is_some_and(|id| id != requester))
     };
 
     // 1. FREE slots: own resident KV, else the oldest resident KV, else any.
@@ -672,34 +715,19 @@ pub fn find_slot(
 
     // 2. PARKED leases: past their grace, or within grace of a lower class.
     let mut parked_seen = false;
-    let mut parked: Vec<(Class, Instant, usize)> = Vec::new();
+    let mut parked: Vec<(i32, Instant, usize)> = Vec::new();
     for s in engine.slots.iter().filter(|s| s.state == LeaseState::Parked) {
         if s.session.as_deref() == Some(requester) || reserved(s) {
             continue;
         }
         parked_seen = true;
-        let class = s
-            .session
-            .as_deref()
-            .map(|id| class_of(engine, id))
-            .unwrap_or(Class::Normal);
-        let past_grace = s
-            .hard_deadline
-            .map(|d| d <= now)
-            .unwrap_or(true);
-        // Within grace only a strictly lower LEVEL may take the park: the
-        // stored run decisions compare, not the class field (task 2.5).
-        let victim_level = s
-            .session
-            .as_deref()
-            .map_or_else(|| (class.level() as i32) * 100, |id| engine.decision_level(id));
-        if past_grace || victim_level < engine.decision_level(requester) {
-            parked.push((class, s.state_since.unwrap_or(now), s.index));
+        if parked_takeable(engine, s, engine.decision_level(requester), now) {
+            parked.push((slot_level(engine, s), s.state_since.unwrap_or(now), s.index));
         }
     }
     if let Some(idx) = parked
         .iter()
-        .min_by_key(|(class, since, idx)| (*class, *since, *idx))
+        .min_by_key(|(level, since, idx)| (*level, *since, *idx))
         .map(|(_, _, idx)| *idx)
     {
         return Ok(idx);
@@ -710,14 +738,6 @@ pub fn find_slot(
     let mut stealable: Vec<(u64, usize)> = Vec::new();
     for s in engine.slots.iter().filter(|s| s.state == LeaseState::Held) {
         if s.session.as_deref() == Some(requester) || reserved(s) {
-            continue;
-        }
-        let v_class = s
-            .session
-            .as_deref()
-            .map(|id| class_of(engine, id))
-            .unwrap_or(Class::Normal);
-        if steal_k(&engine.settings, r_class, v_class).is_none() {
             continue;
         }
         match steal_test(engine, requester, s.index, now, stall) {
@@ -732,7 +752,7 @@ pub fn find_slot(
                         )
                         .num(
                             "need_s",
-                            format!("{:.0}", steal_need(engine, s, r_class, stall)),
+                            format!("{:.0}", steal_need(engine, s, requester, stall)),
                         ),
                     StealBlock::Budget => BlockInfo::new(FindingBlock::EvictionBudget)
                         .num(
@@ -800,15 +820,10 @@ pub fn find_slot(
 fn steal_need(
     engine: &Engine,
     slot: &crate::scheduler::engine::Slot,
-    requester: Class,
+    requester: &str,
     stall: &dyn Fn(f64) -> f64,
 ) -> f64 {
-    let v_class = slot
-        .session
-        .as_deref()
-        .map(|id| class_of(engine, id))
-        .unwrap_or(Class::Normal);
-    let k = steal_k(&engine.settings, requester, v_class).unwrap_or(0);
+    let k = steal_k(engine, requester, slot.session.as_deref().unwrap_or_default()).unwrap_or(0);
     let ctx = slot
         .session
         .as_deref()
@@ -864,6 +879,8 @@ mod tests {
             max_queue_s: None,
             reclaim: false,
             uncached_tokens: 0,
+            reserve_tokens: 0,
+            no_kv_guard: false,
             bypass_prefill_gate: false,
             boosted: false,
         }
@@ -1069,8 +1086,8 @@ mod tests {
         assert_eq!(engine.slots[0].state, LeaseState::Free);
         assert_eq!(engine.evictions_in_window(t), 0);
 
-        // A reclaim hands the borrowed slot back to the lender at the
-        // borrower's boundary; the borrower is re-queued (cold) by the caller.
+        // A reclaim frees the borrowed slot at the borrower's boundary; the
+        // next pass grants it to the waiting lender.
         let mut engine = eng(1);
         add(&mut engine, "v", Class::Normal, 900);
         add(&mut engine, "r", Class::High, 700);
@@ -1086,9 +1103,8 @@ mod tests {
                 borrower: "r".to_string(),
             }]
         );
-        assert_eq!(engine.slots[0].session.as_deref(), Some("v"));
-        assert_eq!(engine.slots[0].state, LeaseState::Active);
-        assert_eq!(engine.sessions["r"].state, SessionState::Queued);
+        assert_eq!(engine.slots[0].state, LeaseState::Free);
+        assert_eq!(engine.slots[0].borrowed_from, None);
         assert_eq!(engine.sessions["r"].slot, None);
     }
 
@@ -1190,23 +1206,47 @@ mod tests {
 
     #[test]
     fn steal_k_table() {
-        let s = SchedulerSettings::default();
-        // k table: same class pays k_same (low→low included); k = 0 only for a
-        // strictly higher class taking a low/background hold.
-        assert_eq!(steal_k(&s, Class::Normal, Class::Low), Some(0));
-        assert_eq!(steal_k(&s, Class::Normal, Class::Background), Some(0));
-        assert_eq!(steal_k(&s, Class::High, Class::Low), Some(0));
-        assert_eq!(steal_k(&s, Class::High, Class::Normal), Some(2));
-        assert_eq!(steal_k(&s, Class::Normal, Class::Normal), Some(5));
-        assert_eq!(steal_k(&s, Class::High, Class::High), Some(5));
-        assert_eq!(steal_k(&s, Class::Low, Class::Low), Some(5));
-        assert_eq!(steal_k(&s, Class::Low, Class::Background), Some(0));
-        assert_eq!(steal_k(&s, Class::Low, Class::Normal), None);
-        assert_eq!(steal_k(&s, Class::Normal, Class::High), None);
-        assert_eq!(steal_k(&s, Class::Normal, Class::Top), None);
-        assert_eq!(steal_k(&s, Class::High, Class::Top), None);
-        assert_eq!(steal_k(&s, Class::Top, Class::Top), None);
-        assert_eq!(steal_k(&s, Class::Top, Class::Normal), Some(5));
+        // k table: an equal level pays k_same (low→low included); k = 0 only
+        // for a strictly lower level that yields.
+        let mut e = eng(1);
+        for c in [Class::Background, Class::Low, Class::Normal, Class::High, Class::Top] {
+            add(&mut e, &format!("r-{}", c.label()), c, 0);
+            add(&mut e, &format!("v-{}", c.label()), c, 0);
+        }
+        let k = |r: Class, v: Class| {
+            steal_k(&e, &format!("r-{}", r.label()), &format!("v-{}", v.label()))
+        };
+        assert_eq!(k(Class::Normal, Class::Low), Some(0));
+        assert_eq!(k(Class::Normal, Class::Background), Some(0));
+        assert_eq!(k(Class::High, Class::Low), Some(0));
+        assert_eq!(k(Class::High, Class::Normal), Some(2));
+        assert_eq!(k(Class::Normal, Class::Normal), Some(5));
+        assert_eq!(k(Class::High, Class::High), Some(5));
+        assert_eq!(k(Class::Low, Class::Low), Some(5));
+        assert_eq!(k(Class::Low, Class::Background), Some(0));
+        assert_eq!(k(Class::Low, Class::Normal), None);
+        assert_eq!(k(Class::Normal, Class::High), None);
+        assert_eq!(k(Class::Normal, Class::Top), None);
+        assert_eq!(k(Class::High, Class::Top), None);
+        assert_eq!(k(Class::Top, Class::Top), None);
+        assert_eq!(k(Class::Background, Class::Background), None, "background never steals");
+    }
+
+    /// A starved `low` boosted for its run is protected as `normal`: another
+    /// `normal` pays k_same for its hold, and a `low` may not take it at all.
+    #[test]
+    fn boosted_low_is_protected_as_normal() {
+        let t = t0();
+        let mut e = eng(1);
+        add(&mut e, "n", Class::Normal, 0);
+        add(&mut e, "l", Class::Low, 0);
+        add(&mut e, "b", Class::Low, 0);
+        assert_eq!(steal_k(&e, "n", "b"), Some(0));
+        let b = e.sessions.get_mut("b").unwrap();
+        b.note_request(t, 0.0, false);
+        b.run.as_mut().unwrap().boosted = true;
+        assert_eq!(steal_k(&e, "n", "b"), Some(5));
+        assert_eq!(steal_k(&e, "l", "b"), None);
     }
 
     #[test]
@@ -1285,55 +1325,85 @@ mod tests {
     #[test]
     fn borrowed() {
         let t = t0();
-        // A session that never borrowed has nothing to return.
-        let mut engine = eng(2);
-        add(&mut engine, "v", Class::Normal, 900);
-        assert_eq!(lender_returns(&mut engine, "v", t), None);
+        let lent = |slots: usize| {
+            let mut engine = eng(slots);
+            hold(&mut engine, 0, "v", Class::Normal, 900, (600.0, 900.0), t);
+            add(&mut engine, "r", Class::High, 700);
+            steal_lease(&mut engine, "r", 0, t, &stall).unwrap();
+            engine
+        };
+        // The steal itself queues nobody: the lender is still in its tool wait.
+        let mut engine = lent(1);
+        assert!(engine.queue.is_empty());
+        assert_eq!(borrowed_slot(&engine, "v"), Some(0));
+        mark_reclaims(&mut engine);
+        assert!(!engine.slots[0].reclaim_marked, "nobody is waiting for it");
 
-        // Path 1: a FREE slot exists — the lender takes it, the borrower
-        // keeps the borrowed slot and the borrow is settled.
-        let mut engine = eng(2);
-        hold(&mut engine, 0, "v", Class::Normal, 900, (600.0, 900.0), t);
-        add(&mut engine, "r", Class::High, 700);
-        steal_lease(&mut engine, "r", 0, t, &stall).unwrap();
-        assert_eq!(lender_returns(&mut engine, "v", t), Some(LenderReturn::FreeSlot(1)));
-        assert_eq!(engine.slots[1].session.as_deref(), Some("v"));
-        assert_eq!(engine.slots[0].session.as_deref(), Some("r"), "borrower keeps its slot");
+        // A lender that got a FREE slot settles the borrow; the borrower keeps
+        // its slot.
+        let mut engine = lent(2);
+        dispatch_turn(&mut engine, 1, "v", t);
+        assert_eq!(engine.slots[0].session.as_deref(), Some("r"));
         assert_eq!(engine.slots[0].borrowed_from, None, "borrow settled");
 
-        // Path 2: no free slot — the lender ranks first in its class and the
-        // reclaim fires at the borrower's next turn boundary; the borrower
-        // goes cold and re-queued mid-run (penalty capped at one turn).
-        let mut engine = eng(1);
-        hold(&mut engine, 0, "v", Class::Normal, 900, (600.0, 900.0), t);
-        add(&mut engine, "r", Class::High, 700);
-        steal_lease(&mut engine, "r", 0, t, &stall).unwrap();
-        assert_eq!(
-            lender_returns(&mut engine, "v", t),
-            Some(LenderReturn::ReclaimAtBoundary(0))
-        );
+        // No slot: the waiting lender marks the borrower. The borrower's own
+        // tool wait keeps the borrow, and a run end gives the slot up at once.
+        let mut engine = lent(1);
+        let mut v = req("v", t);
+        v.reclaim = true;
+        engine.queue.push_back(v);
+        mark_reclaims(&mut engine);
         assert!(engine.slots[0].reclaim_marked);
-        assert_eq!(engine.slots[0].session.as_deref(), Some("r"), "borrower still generating");
-        // The borrower's turn ends: the lender takes the slot back.
-        engine.sessions.get_mut("r").unwrap().note_response(at(t, 20), true, 700);
-        let effects = apply_turn_marks(&mut engine, 0, at(t, 20));
-        assert_eq!(
-            effects,
-            vec![MarkEffect::Reclaimed { slot: 0, lender: "v".to_string(), borrower: "r".to_string() }]
-        );
-        assert_eq!(engine.slots[0].state, LeaseState::Active);
-        assert_eq!(engine.slots[0].session.as_deref(), Some("v"));
-        assert_eq!(engine.sessions["r"].state, SessionState::Queued, "borrower re-queued mid-run");
-        // The caller re-queues the borrower cold; a later lender without the
-        // session on file just clears the mark.
+        end_run(&mut engine, 0, t);
+        assert_eq!(engine.slots[0].state, LeaseState::Free, "no park grace against the lender");
+
+        // The borrower's next turn keeps the borrow on record.
+        let mut engine = lent(1);
+        hold_for_tools(&mut engine, 0, t, 600.0, 5.0);
+        dispatch_turn(&mut engine, 0, "r", t);
+        assert_eq!(borrowed_slot(&engine, "v"), Some(0));
+
+        // A lender that left the queue reclaims nothing.
+        engine.slots[0].reclaim_marked = true;
+        mark_reclaims(&mut engine);
+        assert!(apply_turn_marks(&mut engine, 0, t).is_empty());
+        assert_eq!(engine.slots[0].session.as_deref(), Some("r"));
+    }
+
+    /// The whole return inside one pass: the lender's request takes the slot
+    /// back from a borrower in a tool wait, with no steal test and no budget.
+    #[test]
+    fn lender_takes_its_slot_back() {
+        let t = t0();
         let mut engine = eng(1);
         hold(&mut engine, 0, "v", Class::Normal, 900, (600.0, 900.0), t);
         add(&mut engine, "r", Class::High, 700);
         steal_lease(&mut engine, "r", 0, t, &stall).unwrap();
-        lender_returns(&mut engine, "v", t).unwrap();
-        engine.sessions.remove("v");
-        assert!(apply_turn_marks(&mut engine, 0, t).is_empty());
-        assert!(!engine.slots[0].reclaim_marked);
+        hold_for_tools(&mut engine, 0, t, 600.0, 5.0);
+        let spent = engine.evictions_in_window(t);
+        let mut v = req("v", t);
+        v.reclaim = true;
+        engine.queue.push_back(v);
+        let mut sink = VecSink::default();
+        let mut ledger = pass::FairnessLedger::new();
+        pass::schedule(&mut engine, &mut ledger, &mut pass::AllowAll, at(t, 1), &mut sink);
+        assert_eq!(sink.dispatched, vec![("v".to_string(), 0)]);
+        assert_eq!(engine.sessions["r"].slot, None);
+        assert_eq!(engine.evictions_in_window(at(t, 1)), spent);
+    }
+
+    /// A taken park leaves no stale slot on the session that had it.
+    #[test]
+    fn taken_park_clears_its_old_holder() {
+        let t = t0();
+        let mut engine = eng(1);
+        add(&mut engine, "old", Class::Low, 0);
+        add(&mut engine, "new", Class::Normal, 0);
+        dispatch_turn(&mut engine, 0, "old", t);
+        end_run(&mut engine, 0, t);
+        dispatch_turn(&mut engine, 0, "new", t);
+        assert_eq!(engine.sessions["old"].slot, None);
+        assert_eq!(engine.sessions["new"].slot, Some(0));
     }
 
     #[test]

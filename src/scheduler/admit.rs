@@ -7,58 +7,62 @@
 //! freely. The rules apply in this order, and the first failing one is the
 //! stall reason (its numbers travel with the verdict):
 //!
-//! 0. **Bypass** — a decision with `bypass_admission` (the policy grants it to
-//!    `high`/`normal`) or the `X-No-Kv-Guard` header skips rules 1–2 only;
-//!    the cold-prefill cap still applies.
-//! 1. **KV rules** — the run's reservation must fit the engine's KV
-//!    headroom (measured from `/cache` as positions − used — the
-//!    `kv_cache_usage` gauge is never the bound: warm conversations hold
-//!    their reservations, so it reads high without meaning pressure). After
-//!    `ctx + max_tokens` the room left must reach the class margin
-//!    `max(floor, (1 + slack) × Σ expected growth of warm normal-or-higher
-//!    sessions)`. When it does not fit, the LRU-model escape admits the run
-//!    only if every conversation it would forget is permitted: `low` may
-//!    forget `low`/`background`, `background` only `background`. Fallback
-//!    mode (no KV telemetry) skips the KV rules
-//!    ([`crate::scheduler::warm::kv_rule_passes`]).
-//! 2. **Load rule** — the whole spec rule: `low` needs B ≤ H,
-//!    L_short < S/2 and L_long(τ) < S/2; `background` needs no
-//!    `normal`-or-higher turn ACTIVE, B ≤ H and both averages < S/4
-//!    (`H = floor(S/2)`). The one-slot engine falls out of this directly:
-//!    `H = 0`, so `low` needs the engine empty and below half busy. There is
-//!    no rescue path and no extra targets — this is the rule.
-//! 3. **Cold-prefill cap** — a cold run start whose uncached prompt exceeds
-//!    `prefill_rate × class bound` waits with
-//!    `cold_prefill_too_long`. `background` uses `background_prefill_max_stall_s`;
-//!    `low` uses `low_prefill_max_stall_s` and only while normal-or-higher work
-//!    is ACTIVE (the spec's waived-cold condition).
+//! 1. **Load rule** — `low` needs B ≤ H, L_short < S/2 and L_long(τ) < S/2;
+//!    `background` needs no `normal`-or-higher turn ACTIVE, B ≤ H and both
+//!    averages < S/4 (`H = floor(S/2)`). The one-slot engine falls out of this
+//!    directly: `H = 0`, so `low` needs the engine empty and below half busy.
+//! 2. **Cold-prefill cap** — a cold start whose uncached prompt exceeds
+//!    `prefill_rate × class bound` waits with `cold_prefill_too_long`.
+//!    `background` uses `background_prefill_max_stall_s`; `low` uses
+//!    `low_prefill_max_stall_s` and only while normal-or-higher work is ACTIVE.
+//! 3. **KV rule** — the request's own reservation (cold: context plus
+//!    `max_tokens`; warm: its expected growth) must fit the headroom measured
+//!    from `/cache` (positions − used, never the `kv_cache_usage` gauge) minus
+//!    the class margin `max(floor, (1 + slack) × Σ expected growth of warm
+//!    normal-or-higher sessions)`. When it does not fit, the LRU model names
+//!    the conversations that would be forgotten to make the room, and the run
+//!    is admitted only if this class may forget every one of them: `low` may
+//!    forget `low`/`background`, `background` only `background`. Fallback mode
+//!    (no KV telemetry) skips this rule. `X-No-Kv-Guard` skips it for its own
+//!    request, and nothing else.
 //!
-//! **Starvation boost**: a `low` run start is treated one level higher when
-//! the session's last run started more than `low_boost_after_s` ago (and no
-//! longer "unboosted" for the prefill gate) — see
-//! [`pass::apply_starvation_boost`]. The session keeps its class label
-//! everywhere else.
+//! A decision with `bypass_admission` skips the load and KV rules.
 //!
-//! **Eviction marking** ([`mark_evictions`]): when queued contenders need slots
-//! the engine cannot give, the pass marks evictions before dispatch. A
-//! contender is a queued `normal`-or-higher request WITHOUT a lease — lease
-//! holders waiting behind a gate contend for nothing; a `low` contender never
-//! triggers an eviction. `background` additionally gives slots back on
-//! compute contention (normal-or-higher turns ACTIVE and B_act > H). Victims
-//! go lowest class first, then tool wait, smallest context, latest run
-//! start; when fewer are evictable than needed, as many as available go —
-//! never none. PARKED victims are released at once, HELD/ACTIVE victims wait
-//! their turn boundary (D3), and the anti-thrash budget
-//! (`max_evictions_per_10min`) caps the whole exercise. Steal immunity does
-//! NOT exempt an eviction (spec "Immunity covers steal only").
+//! Admission runs at a run start and at the resumption of an evicted run. A
+//! starved `low` boosted for its run counts as `normal` and passes
+//! ([`crate::scheduler::pass::apply_starvation_boost`]).
+//!
+//! **Eviction marking** ([`mark_evictions`]): a contender is a queued
+//! `normal`-or-higher request WITHOUT a lease that finds no `FREE` slot and no
+//! `PARKED` lease it may take. Each one costs one yielding victim of a lower
+//! level; `background` additionally gives slots back on compute contention
+//! (normal-or-higher turns ACTIVE and B_act > H). Victims go lowest level
+//! first, then tool wait, smallest context, latest run start; when fewer are
+//! evictable than needed, as many as available go. A HELD victim sits at a turn
+//! boundary and is evicted at once, an ACTIVE one at the end of its turn, and
+//! the anti-thrash budget (`max_evictions_per_10min`) caps the whole exercise.
+//! Steal immunity does NOT exempt an eviction.
 
 use std::time::Instant;
 
 use crate::scheduler::engine::{Class, Engine, LeaseState};
-use crate::scheduler::lease::{self, park_grace_s};
+use crate::scheduler::lease;
+use crate::scheduler::policy;
 use crate::scheduler::pass::{Admit, PassHooks, QueuedRequest, StallReason};
 
-/// The KV and rate readings one admission decision needs — everything that
+/// One conversation the cache model believes warm, as the KV rule sees it.
+#[derive(Clone, Debug)]
+pub struct WarmPeer {
+    /// Session it belongs to.
+    pub session: String,
+    /// The class it is treated as (`normal` when the engine forgot it: never
+    /// assume an unknown conversation may be thrown away).
+    pub class: Class,
+    /// KV positions forgetting it would free.
+    pub reservation: u64,
+}
+
+/// The engine-wide KV and rate readings admission runs on — everything that
 /// lives in telemetry and the warm estimate rather than in [`Engine`]. The
 /// dispatcher refreshes it from `EngineTelemetry` and the cache model before
 /// each pass; warmth itself (`req.warm`) is resolved per `kv_mode` there
@@ -67,8 +71,6 @@ use crate::scheduler::pass::{Admit, PassHooks, QueuedRequest, StallReason};
 pub struct AdmissionView {
     /// Fallback mode (no `/cache`): the KV rules pass.
     pub fallback: bool,
-    /// `X-No-Kv-Guard` on this request: skips rules 1–2 like `bypass_admission`.
-    pub no_kv_guard: bool,
     /// Telemetry headroom is tight (stale counters or the pool is waiting for
     /// room): treat the KV rules as failing.
     pub headroom_tight: bool,
@@ -80,16 +82,12 @@ pub struct AdmissionView {
     pub kv_headroom_tokens: Option<u64>,
     /// KV capacity in tokens (0 = unknown → the reservation rule skips).
     pub capacity_tokens: u64,
-    /// Context tokens this run will occupy.
-    pub ctx_tokens: u64,
-    /// Requested `max_tokens` of the run start.
-    pub max_tokens: u64,
     /// Σ expected growth of the warm `normal`-or-higher conversations the
     /// margin must protect (tokens).
     pub warm_growth_high: f64,
-    /// The conversations the LRU model would forget to admit this run, by
-    /// class (empty = the model forgets nothing).
-    pub forget_classes: Vec<Class>,
+    /// The warm conversations in the order the LRU model forgets them (least
+    /// recently used first).
+    pub warm: Vec<WarmPeer>,
     /// Measured prefill rate, tokens/s (seeded until measured).
     pub prefill_tok_s: f64,
 }
@@ -99,29 +97,24 @@ impl AdmissionView {
     pub fn fallback(prefill_tok_s: f64) -> Self {
         AdmissionView {
             fallback: true,
-            no_kv_guard: false,
             headroom_tight: false,
             kv_free_pct: None,
             kv_headroom_tokens: None,
             capacity_tokens: 0,
-            ctx_tokens: 0,
-            max_tokens: 0,
             warm_growth_high: 0.0,
-            forget_classes: Vec::new(),
+            warm: Vec::new(),
             prefill_tok_s,
         }
     }
 }
 
-/// The class after the starvation boost: one level up for the yielding
-/// classes only. This class is used for the admission decision ONLY — labels,
-/// queue ranking and steal masks keep the decided class.
+/// The class after the starvation boost: `low` counts as `normal`.
+/// `background` is never boosted.
 pub fn boosted_class(class: Class, boosted: bool) -> Class {
     if !boosted {
         return class;
     }
     match class {
-        Class::Background => Class::Low,
         Class::Low => Class::Normal,
         other => other,
     }
@@ -142,16 +135,17 @@ pub fn run_start_admission(engine: &Engine, view: &AdmissionView, req: &QueuedRe
     if !eff.is_yielding() {
         return Admit::Allow;
     }
-    let bypass = view.no_kv_guard || decision_bypasses_admission(engine, &req.session);
-    if !bypass {
-        if let Some(deny) = kv_rule(engine, view, req, eff) {
-            return deny;
-        }
-        if let Some(deny) = load_rule(engine, &req.session, eff) {
-            return deny;
-        }
+    let bypass = decision_bypasses_admission(engine, &req.session);
+    if !bypass && let Some(deny) = load_rule(engine, &req.session, eff) {
+        return deny;
     }
     if let Some(deny) = cold_prefill_rule(engine, view, req, eff) {
+        return deny;
+    }
+    if !bypass
+        && !req.no_kv_guard
+        && let Some(deny) = kv_rule(engine, view, req, eff)
+    {
         return deny;
     }
     Admit::Allow
@@ -167,7 +161,7 @@ fn decision_bypasses_admission(engine: &Engine, session: &str) -> bool {
         .is_some_and(|d| d.capabilities.bypass_admission)
 }
 
-/// Rule 1: KV headroom, reservation fit and the LRU escape. `None` = passes.
+/// Rule 3: KV headroom, reservation fit and the LRU escape. `None` = passes.
 /// Headroom is measured from `/cache` as positions − used; the
 /// `kv_cache_usage` gauge is NOT an admission bound — warm conversations hold
 /// their reservations, so it reads high without meaning pressure (PR !82
@@ -175,7 +169,7 @@ fn decision_bypasses_admission(engine: &Engine, session: &str) -> bool {
 fn kv_rule(
     engine: &Engine,
     view: &AdmissionView,
-    _req: &QueuedRequest,
+    req: &QueuedRequest,
     eff: Class,
 ) -> Option<Admit> {
     let s = &engine.settings;
@@ -193,7 +187,7 @@ fn kv_rule(
     }
     let cap = view.capacity_tokens as f64;
     let headroom = view.kv_headroom_tokens.unwrap_or(0) as f64;
-    let reserve = view.ctx_tokens as f64 + view.max_tokens as f64;
+    let reserve = req.reserve_tokens as f64;
     let room_pct = ((headroom - reserve) / cap * 100.0).max(0.0);
     // The per-class margin: max(floor, (1 + slack) × Σ expected growth of
     // warm normal-or-higher sessions).
@@ -204,21 +198,31 @@ fn kv_rule(
         ),
         _ => (s.kv_margin_floor.low as f64, s.kv_margin_slack.low),
     };
-    let margin_pct = floor.max((1.0 + slack) * view.warm_growth_high) / cap * 100.0;
-    if room_pct >= margin_pct {
+    let margin = floor.max((1.0 + slack) * view.warm_growth_high);
+    let margin_pct = margin / cap * 100.0;
+    if headroom - reserve >= margin {
         return None;
     }
-    // The LRU escape: allowed when there is a conversation to forget and
-    // every conversation the model would forget is one this class may forget
-    // (spec "KV headroom margin"). With nothing warm to forget there is no
-    // room to be made and the margin stands.
+    // The LRU escape: the model forgets its oldest conversations until the
+    // reservation and the margin fit, and every one of them must be one this
+    // class may forget (spec "KV headroom margin"). Forgetting them all may
+    // still not cover the margin (a pool smaller than the class floor): the run
+    // is admitted then too, since nothing it must protect is left. With nothing
+    // warm to forget there is no room to be made and the margin stands.
+    let mut deficit = reserve + margin - headroom;
+    let mut forget: Vec<Class> = Vec::new();
+    for peer in view.warm.iter().filter(|p| p.session != req.session) {
+        if deficit <= 0.0 {
+            break;
+        }
+        forget.push(peer.class);
+        deficit -= peer.reservation as f64;
+    }
     let may_forget = |v: Class| match eff {
         Class::Background => v == Class::Background,
         _ => v == Class::Background || v == Class::Low,
     };
-    if !view.forget_classes.is_empty()
-        && view.forget_classes.iter().all(|c| may_forget(*c))
-    {
+    if !forget.is_empty() && forget.iter().all(|c| may_forget(*c)) {
         return None;
     }
     Some(Admit::Deny(
@@ -226,9 +230,11 @@ fn kv_rule(
         vec![
             ("room_pct", format!("{room_pct:.1}")),
             ("margin_pct", format!("{margin_pct:.1}")),
+            ("need_tokens", req.reserve_tokens.to_string()),
+            ("free_after_margin", format!("{:.0}", (headroom - margin).max(0.0))),
             (
                 "would_forget",
-                view.forget_classes
+                forget
                     .iter()
                     .map(|c| c.label())
                     .collect::<Vec<_>>()
@@ -238,7 +244,7 @@ fn kv_rule(
     ))
 }
 
-/// Rule 2: the load rule — the whole spec rule, no rescue and no extra
+/// Rule 1: the load rule — the whole spec rule, no rescue and no extra
 /// targets: `low` — B ≤ H, L_short < S/2, L_long(τ) < S/2; `background` — no
 /// `normal`-or-higher turn ACTIVE, B ≤ H and both averages < S/4. `None` =
 /// passes.
@@ -264,12 +270,10 @@ fn load_rule(engine: &Engine, session: &str, eff: Class) -> Option<Admit> {
     if !over_b && !over_l {
         return None;
     }
-    let reason = if engine.b_hi() > 0 {
-        StallReason::HigherActive
-    } else {
-        StallReason::LoadHigh
-    };
-    Some(Admit::Deny(reason, load_nums(engine, sess, eff)))
+    Some(Admit::Deny(
+        StallReason::LoadHigh,
+        load_nums(engine, sess, eff),
+    ))
 }
 
 /// The τ to read `L_long` at: the run's stored τ, else the class choice from
@@ -304,7 +308,7 @@ fn load_nums(
     ]
 }
 
-/// Rule 3: the cold-prefill cap. `None` = passes.
+/// Rule 2: the cold-prefill cap. `None` = passes.
 fn cold_prefill_rule(
     engine: &Engine,
     view: &AdmissionView,
@@ -338,153 +342,131 @@ fn cold_prefill_rule(
     ))
 }
 
-/// Mark evictions for the queued contenders (spec "Eviction conditions,
-/// victim and resume"). One pass of the scheduler runs this before dispatch:
-/// every previous mark is cleared first (contention that ended cancels the
-/// eviction), then each contender group that the free slots cannot serve
-/// marks its victims. A contender is a queued `normal`-or-higher request
-/// WITHOUT a lease — a holder waiting behind top throttle or the gate already
-/// owns its slot and contends for nothing. A `low` contender triggers no
-/// eviction (spec). Compute contention evicts `background` too: while
-/// `normal`-or-higher turns are ACTIVE and B_act > H, background leases give
-/// their slots back. PARKED victims are released at once; HELD/ACTIVE victims
-/// carry the mark to their turn boundary ([`lease::apply_turn_marks`],
-/// which spends the budget and stamps `evicted_at`). When fewer are evictable
-/// than the contenders need, as many as available are evicted — not none.
+/// Mark evictions for the queued contenders (spec "Eviction conditions, victim
+/// and resume"). One pass of the scheduler runs this before dispatch: every
+/// previous mark is cleared first (contention that ended cancels the eviction),
+/// then each contender nothing else can serve costs one victim.
+///
+/// A contender is a queued request that does not yield and is not `top` work
+/// (that has its own path), WITHOUT a lease. Takeable `PARKED` leases serve
+/// contenders like `FREE` slots do: they cost no eviction and no budget.
 pub fn mark_evictions(engine: &mut Engine, now: Instant) {
     for slot in engine.slots.iter_mut() {
         slot.evict_marked = false;
     }
-    let mut hi_need = 0usize; // queued normal/high requests without a lease
-    for r in engine.queue.iter() {
-        let Some(sess) = engine.sessions.get(&r.session) else {
-            continue;
-        };
-        if sess.slot.is_some() {
-            continue; // a lease holder is never a contender
-        }
-        match sess.class {
-            Class::Normal | Class::High => hi_need += 1,
-            _ => {}
-        }
-    }
-    let open = engine
+    let mut contenders: Vec<i32> = engine
+        .queue
+        .iter()
+        .filter(|r| {
+            engine
+                .sessions
+                .get(&r.session)
+                .is_some_and(|s| s.slot.is_none() && !s.effective_class().is_yielding())
+                && !policy::is_top_work(engine, &r.session)
+        })
+        .map(|r| engine.decision_level(&r.session))
+        .collect();
+    // Lowest level first: whatever it may take, every higher one may too.
+    contenders.sort_unstable();
+    let mut open: Vec<&crate::scheduler::engine::Slot> = engine
         .slots
         .iter()
-        .filter(|sl| sl.state == LeaseState::Free && !sl.top_reserved)
-        .count();
-    let hi = hi_need.saturating_sub(open);
+        .filter(|sl| {
+            !sl.top_reserved && matches!(sl.state, LeaseState::Free | LeaseState::Parked)
+        })
+        .collect();
+    let unserved: Vec<i32> = contenders
+        .into_iter()
+        .filter(|level| {
+            let pick = open.iter().position(|sl| {
+                sl.state == LeaseState::Free || lease::parked_takeable(engine, sl, *level, now)
+            });
+            match pick {
+                Some(i) => {
+                    open.swap_remove(i);
+                    false
+                }
+                None => true,
+            }
+        })
+        .collect();
     // Marks + immediate releases may not outspend the eviction budget.
     let mut budget = engine
         .settings
         .max_evictions_per_10min
         .saturating_sub(engine.evictions_in_window(now) as u32) as usize;
-    if hi > 0 {
-        select_and_evict(engine, now, hi, &[Class::Low, Class::Background], &mut budget);
+    if let Some(level) = unserved.iter().max() {
+        let allowed = [Class::Low, Class::Background];
+        select_and_evict(engine, now, unserved.len(), &allowed, *level, &mut budget);
     }
     // Compute contention: background gives slots back while normal-or-higher
     // turns crowd the engine past its admission headroom.
-    if engine.b_hi() > 0 && engine.b_act() > engine.h() && budget > 0 {
+    if engine.b_hi() > 0 && engine.b_act() > engine.h() {
         let want = engine.b_act() - engine.h();
-        select_and_evict(engine, now, want, &[Class::Background], &mut budget);
+        let level = policy::class_level(Class::Normal);
+        select_and_evict(engine, now, want, &[Class::Background], level, &mut budget);
     }
 }
 
-fn holder_class(engine: &Engine, slot: &crate::scheduler::engine::Slot) -> Option<Class> {
-    slot.session
-        .as_ref()
-        .and_then(|id| engine.sessions.get(id))
-        .map(|s| s.class)
-}
-
-/// Evict up to `need` victims from `allowed`, in the spec's victim order:
-/// lowest class first, within a class preferring one in a tool wait, then the
-/// smallest context, then the latest run start. When fewer are evictable than
-/// needed, the evictable ones are still taken (one victim per contender,
-/// never all-or-nothing). `budget` caps how many this pass may spend.
+/// Evict up to `need` victims of the `allowed` classes below `level`, in the
+/// spec's victim order: lowest level first, within a level preferring one in a
+/// tool wait, then the smallest context, then the latest run start. When fewer
+/// are evictable than needed, the evictable ones are still taken. `budget` caps
+/// how many this pass may spend. `PARKED` leases are no victims: they are
+/// takeable as they are.
 fn select_and_evict(
     engine: &mut Engine,
     now: Instant,
     need: usize,
     allowed: &[Class],
+    level: i32,
     budget: &mut usize,
 ) {
-    if need == 0 || *budget == 0 || !engine.eviction_budget_left(now) {
-        return;
-    }
-    // (slot, level, in tool wait, ctx tokens, last run start, state age) —
-    // levels are the stored run decisions, not the class field (task 2.5).
-    let mut victims: Vec<(usize, i32, bool, u64, Instant, Instant)> = Vec::new();
-    for sl in engine.slots.iter() {
-        if sl.state == LeaseState::Free {
-            continue;
-        }
-        let Some(class) = holder_class(engine, sl) else {
-            continue;
-        };
-        if !allowed.contains(&class) {
-            continue;
-        }
-        // A PARKED lease inside its class' grace is protected.
-        if sl.state == LeaseState::Parked {
-            let grace = park_grace_s(&engine.settings, class);
-            if sl.state_since.is_some_and(|t| {
-                now.saturating_duration_since(t) < std::time::Duration::from_secs(grace)
-            }) {
-                continue;
+    // (slot, level, in tool wait, ctx tokens, run start)
+    let mut victims: Vec<(usize, i32, bool, u64, Instant)> = engine
+        .slots
+        .iter()
+        .filter(|sl| sl.state.is_busy() && !sl.evict_marked && !sl.top_reserved)
+        .filter_map(|sl| {
+            let id = sl.session.as_deref()?;
+            let v_level = engine.decision_level(id);
+            if !allowed.contains(&engine.effective_class(id)) || v_level >= level {
+                return None;
             }
-        }
-        let state_since = sl.state_since.unwrap_or(now);
-        let level = sl
-            .session
-            .as_deref()
-            .map(|id| engine.decision_level(id))
-            .unwrap_or_else(|| (class.level() as i32) * 100);
-        let run_start = sl
-            .session
-            .as_ref()
-            .and_then(|id| engine.sessions.get(id))
-            .and_then(|s| s.run.as_ref())
-            .map(|r| r.started)
-            .unwrap_or(state_since);
-        victims.push((
-            sl.index,
-            level,
-            sl.state == LeaseState::Held,
-            sl.ctx_tokens,
-            run_start,
-            state_since,
-        ));
-    }
-    if victims.is_empty() {
-        return;
-    }
-    // Spec "Victim order": lowest class; within a class prefer a tool wait,
-    // then the smallest context, then the latest run start.
+            let run_start = engine
+                .sessions
+                .get(id)
+                .and_then(|s| s.run.as_ref())
+                .map(|r| r.started)
+                .or(sl.state_since)
+                .unwrap_or(now);
+            Some((
+                sl.index,
+                v_level,
+                sl.state == LeaseState::Held,
+                sl.ctx_tokens,
+                run_start,
+            ))
+        })
+        .collect();
     victims.sort_by(|a, b| {
         a.1.cmp(&b.1)
             .then(b.2.cmp(&a.2))
             .then(a.3.cmp(&b.3))
             .then(b.4.cmp(&a.4))
-            .then(b.5.cmp(&a.5))
     });
-    for &(slot, _class, _, _, _, _) in victims.iter().take(need) {
+    for (slot, _, held, _, _) in victims.into_iter().take(need) {
         if *budget == 0 {
             break;
         }
         *budget -= 1;
-        if engine.slots[slot].state == LeaseState::Parked {
-            // A parked lease is released at once — nobody is generating.
+        if held {
+            // A tool wait is a turn boundary: the eviction takes effect now.
             if let Some(id) = engine.slots[slot].session.clone() {
-                lease::note_evicted(engine, &id, now);
-                if let Some(sess) = engine.sessions.get_mut(&id) {
-                    sess.slot = None;
-                }
+                lease::evict_now(engine, slot, &id, now);
             }
-            engine.spend_eviction(now);
-            lease::release_slot(engine, slot, now);
         } else {
-            // HELD/ACTIVE: apply at the turn boundary (D3), never mid-turn.
+            // ACTIVE: applied when the turn ends, never mid-generation.
             engine.slots[slot].evict_marked = true;
         }
     }
@@ -506,7 +488,7 @@ impl Admission {
 }
 
 impl PassHooks for Admission {
-    fn mark_evictions(&self, engine: &mut Engine, now: Instant) {
+    fn mark_evictions(&mut self, engine: &mut Engine, now: Instant) {
         mark_evictions(engine, now);
     }
 
@@ -558,6 +540,8 @@ mod tests {
             max_queue_s: None,
             reclaim: false,
             uncached_tokens: 0,
+            reserve_tokens: 0,
+            no_kv_guard: false,
             bypass_prefill_gate: false,
             boosted: false,
         }
@@ -565,6 +549,18 @@ mod tests {
     /// A fallback view: KV rules off, seeded 1000 tok/s prefill.
     fn view() -> AdmissionView {
         AdmissionView::fallback(1000.0)
+    }
+    /// Warm conversations, the oldest first, 100k tokens each.
+    fn peers(classes: &[Class]) -> Vec<WarmPeer> {
+        classes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| WarmPeer {
+                session: format!("warm{i}"),
+                class: *c,
+                reservation: 100_000,
+            })
+            .collect()
     }
     fn code(a: Admit) -> String {
         match a {
@@ -604,6 +600,13 @@ mod tests {
         lease::end_run(engine, slot, now);
     }
 
+    /// Lease a slot to a session of `class` and put it in a tool wait.
+    fn held(engine: &mut Engine, slot: usize, id: &str, class: Class, now: Instant) {
+        add(engine, id, class);
+        lease::dispatch_turn(engine, slot, id, now);
+        lease::hold_for_tools(engine, slot, now, 600.0, 300.0);
+    }
+
     #[test]
     fn admission() {
         let t = t0();
@@ -628,7 +631,7 @@ mod tests {
         assert_eq!(code(d.clone()), "kv_headroom");
         assert_eq!(num(&d, "room_pct"), "1.0");
 
-        // X-No-Kv-Guard skips rules 1–2, never the cold-prefill cap.
+        // X-No-Kv-Guard skips the KV rule, never the cold-prefill cap.
         let mut e = eng(4);
         busy(&mut e, 4, Class::Normal, t);
         add(&mut e, "bg", Class::Background);
@@ -636,26 +639,30 @@ mod tests {
         v.fallback = false;
         v.capacity_tokens = 100_000;
         v.kv_headroom_tokens = Some(0);
-        v.forget_classes = vec![Class::Normal];
+        v.warm = peers(&[Class::Normal]);
+        let mut e = eng(4); // an idle engine: only the KV rule speaks
+        add(&mut e, "bg", Class::Background);
         assert_eq!(code(run_start_admission(&e, &v, &qreq("bg", t))), "kv_headroom");
-        v.no_kv_guard = true;
-        assert_eq!(run_start_admission(&e, &v, &qreq("bg", t)), Admit::Allow);
         let mut big = qreq("bg", t);
+        big.no_kv_guard = true;
+        assert_eq!(run_start_admission(&e, &v, &big), Admit::Allow);
+        // It belongs to that request only.
+        assert_eq!(code(run_start_admission(&e, &v, &qreq("bg", t))), "kv_headroom");
         big.uncached_tokens = 60_001;
         assert_eq!(
             code(run_start_admission(&e, &v, &big)),
             "cold_prefill_too_long",
-            "the bypass skips rules 1-2 only"
+            "the header skips the KV rule only"
         );
 
         // Rule 2, load (the spec rule, no rescue): 4 normal ACTIVE on 4
-        // slots — B_act (4) > H (2) with normal work on the engine, so
-        // `higher_active` outranks `load_high`.
+        // slots — B_act (4) > H (2). `low` reports the load, whoever made it;
+        // `higher_active` is background's reason.
         let mut e = eng(4);
         busy(&mut e, 4, Class::Normal, t);
         add(&mut e, "lo", Class::Low);
         let d = run_start_admission(&e, &view(), &qreq("lo", t));
-        assert_eq!(code(d.clone()), "higher_active");
+        assert_eq!(code(d.clone()), "load_high");
         assert_eq!(num(&d, "B"), "4");
         assert_eq!(num(&d, "H"), "2");
         assert_eq!(num(&d, "S"), "4");
@@ -783,57 +790,75 @@ mod tests {
         v.fallback = false;
         v.capacity_tokens = 100_000;
         v.kv_headroom_tokens = Some(60_000);
-        v.ctx_tokens = 40_000;
-        v.max_tokens = 8_000;
         // Room after the reservation is (60k − 48k)/100k = 12 %; the low
         // margin is the floor 2048 tokens (2.048 %) → passes.
         let mut warm = qreq("lo", t);
         warm.warm = true;
+        warm.reserve_tokens = 48_000;
         assert_eq!(run_start_admission(&e, &v, &warm), Admit::Allow);
         // "Margin protects warm normal growth": Σ growth 60k → slack 0.25
         // lifts the margin to 75 % over 12 % of room, and the model would
         // forget a normal conversation.
         v.warm_growth_high = 60_000.0;
-        v.forget_classes = vec![Class::Normal];
+        v.warm = peers(&[Class::Normal]);
         let d = run_start_admission(&e, &v, &warm);
         assert_eq!(code(d.clone()), "kv_headroom");
         assert_eq!(num(&d, "room_pct"), "12.0");
         assert_eq!(num(&d, "margin_pct"), "75.0");
         assert_eq!(num(&d, "would_forget"), "normal");
         // LRU escape: low may forget low/background conversations.
-        v.forget_classes = vec![Class::Background, Class::Low];
+        v.warm = peers(&[Class::Background, Class::Low]);
         assert_eq!(run_start_admission(&e, &v, &warm), Admit::Allow);
         // Background may forget only background.
-        v.forget_classes = vec![Class::Low];
+        v.warm = peers(&[Class::Low]);
         let mut bgr = qreq("bg", t);
         bgr.warm = true;
+        bgr.reserve_tokens = 48_000;
         assert_eq!(code(run_start_admission(&e, &v, &bgr)), "kv_headroom");
-        v.forget_classes = vec![Class::Background];
+        v.warm = peers(&[Class::Background]);
         assert_eq!(run_start_admission(&e, &v, &bgr), Admit::Allow);
+        // A pool smaller than the class floor does not lock the class out when
+        // everything warm is its own to forget; one normal conversation does.
+        let mut small = v.clone();
+        small.capacity_tokens = 4_000;
+        small.kv_headroom_tokens = Some(500);
+        small.warm_growth_high = 0.0;
+        small.warm = peers(&[Class::Background]);
+        small.warm[0].reservation = 2_000;
+        let mut r = qreq("bg", t);
+        r.reserve_tokens = 1_000;
+        assert_eq!(run_start_admission(&e, &small, &r), Admit::Allow);
+        small.warm.push(WarmPeer {
+            session: "n".to_string(),
+            class: Class::Normal,
+            reservation: 1_000,
+        });
+        assert_eq!(code(run_start_admission(&e, &small, &r)), "kv_headroom");
         // The floor covers tiny growth: max(2048, 1.25 × 1000).
         v.warm_growth_high = 1_000.0;
-        v.forget_classes = Vec::new();
+        v.warm = Vec::new();
         assert_eq!(run_start_admission(&e, &v, &warm), Admit::Allow);
 
         // A fat reservation eats the room regardless of warmth: ctx 85k +
         // max 8k leaves (60k − 93k) → 0 % room, under the floor margin.
-        let cold = qreq("lo", t);
+        let mut cold = qreq("lo", t);
+        cold.reserve_tokens = 93_000;
         v.warm_growth_high = 0.0;
-        v.ctx_tokens = 85_000;
-        v.forget_classes = vec![Class::Normal];
+        v.warm = peers(&[Class::Normal]);
         let d = run_start_admission(&e, &v, &cold);
         assert_eq!(code(d.clone()), "kv_headroom", "room 0 % under the floor margin");
         assert_eq!(num(&d, "room_pct"), "0.0");
-        v.forget_classes = vec![Class::Background];
+        v.warm = peers(&[Class::Background]);
         assert_eq!(run_start_admission(&e, &v, &cold), Admit::Allow);
         // Background's margin is max(8192, 1.5 × 40k) = 60 % of the pool:
         // 12 % room does not fit; with no growth its floor (8.2 %) fits.
-        v.ctx_tokens = 40_000;
-        v.forget_classes = vec![Class::Normal];
+        let mut bgr = qreq("bg", t);
+        bgr.reserve_tokens = 48_000;
+        v.warm = peers(&[Class::Normal]);
         v.warm_growth_high = 40_000.0;
-        assert_eq!(code(run_start_admission(&e, &v, &qreq("bg", t))), "kv_headroom");
+        assert_eq!(code(run_start_admission(&e, &v, &bgr)), "kv_headroom");
         v.warm_growth_high = 0.0;
-        assert_eq!(run_start_admission(&e, &v, &qreq("bg", t)), Admit::Allow);
+        assert_eq!(run_start_admission(&e, &v, &bgr), Admit::Allow);
 
         // Tight headroom denies outright; stale counters are treated as tight.
         v.headroom_tight = true;
@@ -863,71 +888,77 @@ mod tests {
     #[test]
     fn evict() {
         let t = t0();
-        // "Exactly one victim per contender": a third normal on an engine
-        // with 2 normal and 2 low marks exactly one low at its boundary.
+        let held_at = |e: &Engine, i: usize| e.slots[i].state == LeaseState::Held;
+        // "Exactly one victim per contender": a third normal on an engine with
+        // 2 normal and 2 low in tool waits evicts exactly one low, at once.
         let mut e = eng(4);
         busy(&mut e, 2, Class::Normal, t);
-        lease::hold_for_tools(&mut e, 2, t, 300.0, 600.0); // l0 held
-        add(&mut e, "l0", Class::Low);
-        e.slots[2].session = Some("l0".to_string());
-        lease::hold_for_tools(&mut e, 3, t, 300.0, 600.0);
-        add(&mut e, "l1", Class::Low);
-        e.slots[3].session = Some("l1".to_string());
+        held(&mut e, 2, "l0", Class::Low, t);
+        held(&mut e, 3, "l1", Class::Low, t);
         contender(&mut e, "n3", Class::Normal, t);
         mark_evictions(&mut e, t);
-        assert_eq!(marked(&e), vec![2], "one victim for one contender");
-        assert!(!marked(&e).contains(&3));
-
-        // A background park is released immediately; HELD victims wait.
-        let mut e = eng(1);
-        parked(&mut e, 0, "bg", Class::Background, t);
-        contender(&mut e, "n1", Class::Normal, t);
-        mark_evictions(&mut e, t);
-        assert_eq!(e.slots[0].state, LeaseState::Free, "parked evictions are immediate");
-        assert_eq!(e.slots[0].resident.as_deref(), Some("bg"), "the cache stays resident");
-        assert!(e.sessions["bg"].evicted_at.is_some());
+        assert_eq!(e.slots[2].state, LeaseState::Free, "a tool wait is a boundary");
+        assert!(held_at(&e, 3), "one victim for one contender");
+        assert_eq!(e.slots[2].resident.as_deref(), Some("l0"), "the cache stays resident");
+        assert!(e.sessions["l0"].resume_pending && e.sessions["l0"].slot.is_none());
         assert_eq!(e.evictions_in_window(t), 1, "the budget paid for it");
 
-        // "Victims include background under traffic": lowest class first —
-        // the background park goes even with a low lease on the engine, and
-        // one contender buys exactly one victim.
+        // A takeable park serves the contender as it is: no victim, no budget.
         let mut e = eng(2);
         parked(&mut e, 0, "bg", Class::Background, t);
-        parked(&mut e, 1, "l", Class::Low, t);
+        held(&mut e, 1, "l", Class::Low, t);
         contender(&mut e, "n1", Class::Normal, t);
         mark_evictions(&mut e, t);
-        assert_eq!(e.slots[0].state, LeaseState::Free, "lowest class first");
-        assert_eq!(e.slots[1].state, LeaseState::Parked, "one victim per contender");
+        assert_eq!(e.slots[0].state, LeaseState::Parked);
+        assert!(held_at(&e, 1));
+        assert_eq!(e.evictions_in_window(t), 0);
+        // Inside its grace too: a lower level may be taken over.
+        let mut e = eng(1);
+        e.settings.park_grace_s.background = 600;
+        parked(&mut e, 0, "bg", Class::Background, t);
+        contender(&mut e, "n1", Class::Normal, t);
+        mark_evictions(&mut e, t);
+        assert_eq!(e.evictions_in_window(t), 0);
+        // One park serves one contender; the second still needs a victim.
+        let mut e = eng(2);
+        parked(&mut e, 0, "bg", Class::Background, t);
+        held(&mut e, 1, "l", Class::Low, t);
+        contender(&mut e, "n1", Class::Normal, t);
+        contender(&mut e, "n2", Class::Normal, t);
+        mark_evictions(&mut e, t);
+        assert_eq!(e.slots[1].state, LeaseState::Free);
 
-        // A low contender never evicts low — only background, and only on an
-        // otherwise empty engine.
-        let mut e = eng(1);
-        parked(&mut e, 0, "l", Class::Low, t);
-        contender(&mut e, "lo", Class::Low, t);
+        // "Victims include background under traffic": lowest level first.
+        let mut e = eng(2);
+        held(&mut e, 0, "l", Class::Low, t);
+        held(&mut e, 1, "bg", Class::Background, t);
+        contender(&mut e, "n1", Class::Normal, t);
         mark_evictions(&mut e, t);
-        assert_eq!(e.slots[0].state, LeaseState::Parked, "low never evicts low");
-        // A background contender never evicts anything.
-        let mut e = eng(1);
-        parked(&mut e, 0, "l", Class::Low, t);
-        contender(&mut e, "bg", Class::Background, t);
-        mark_evictions(&mut e, t);
-        assert_eq!(e.slots[0].state, LeaseState::Parked, "background never evicts");
-        // ... not even a background victim.
-        let mut e = eng(1);
-        parked(&mut e, 0, "bg2", Class::Background, t);
-        contender(&mut e, "bg", Class::Background, t);
-        mark_evictions(&mut e, t);
-        assert_eq!(e.slots[0].state, LeaseState::Parked, "background never evicts");
+        assert_eq!(e.slots[1].state, LeaseState::Free, "lowest class first");
+        assert!(held_at(&e, 0), "one victim per contender");
+
+        // low and background contenders never evict anything.
+        for (contending, victim) in [
+            (Class::Low, Class::Low),
+            (Class::Background, Class::Low),
+            (Class::Background, Class::Background),
+        ] {
+            let mut e = eng(1);
+            held(&mut e, 0, "v", victim, t);
+            contender(&mut e, "c", contending, t);
+            mark_evictions(&mut e, t);
+            assert!(held_at(&e, 0), "{contending:?} never evicts {victim:?}");
+        }
 
         // The eviction budget closes the exercise: 3 in 10 min, no more.
         let mut e = eng(1);
-        parked(&mut e, 0, "bg", Class::Background, t);
+        held(&mut e, 0, "bg", Class::Background, t);
         contender(&mut e, "n1", Class::Normal, t);
         for _ in 0..3 {
             e.spend_eviction(t);
         }
         mark_evictions(&mut e, t);
-        assert_eq!(e.slots[0].state, LeaseState::Parked, "budget spent: they wait");
+        assert!(held_at(&e, 0), "budget spent: they wait");
 
         // Steal immunity does NOT exempt an eviction ("Immunity covers steal
         // only"): the immune low is still a cheap victim.
@@ -938,13 +969,18 @@ mod tests {
         mark_evictions(&mut e, t);
         assert_eq!(marked(&e), vec![0], "immunity guards steal, not eviction");
 
-        // Park grace protects a parked lease; raising it saves the victim.
+        // A boosted low is protected as `normal` until its run ends.
         let mut e = eng(1);
-        e.settings.park_grace_s.background = 600;
-        parked(&mut e, 0, "bg", Class::Background, t);
+        add(&mut e, "lo", Class::Low);
+        e.sessions.get_mut("lo").unwrap().note_request(t, 0.0, false);
+        lease::dispatch_turn(&mut e, 0, "lo", t);
         contender(&mut e, "n1", Class::Normal, t);
+        e.sessions.get_mut("lo").unwrap().run.as_mut().unwrap().boosted = true;
         mark_evictions(&mut e, t);
-        assert_eq!(e.slots[0].state, LeaseState::Parked, "inside park grace");
+        assert!(marked(&e).is_empty(), "boosted low is no victim");
+        e.sessions.get_mut("lo").unwrap().run.as_mut().unwrap().boosted = false;
+        mark_evictions(&mut e, t);
+        assert_eq!(marked(&e), vec![0]);
 
         // Fewer evictable than needed → evict what is evictable, never none.
         let mut e = eng(1);
@@ -954,61 +990,36 @@ mod tests {
         mark_evictions(&mut e, t);
         assert_eq!(marked(&e), vec![0], "2 contenders, 1 evictable: the victim goes");
         // ... and a freed contention clears previous marks.
-        e.slots[0].evict_marked = true;
         e.queue.clear();
         mark_evictions(&mut e, t);
         assert!(marked(&e).is_empty(), "cleared conditions cancel eviction");
 
         // Free capacity serves contenders first — no eviction needed.
         let mut e = eng(3);
-        parked(&mut e, 0, "bg", Class::Background, t);
+        held(&mut e, 0, "bg", Class::Background, t);
         contender(&mut e, "n1", Class::Normal, t);
         mark_evictions(&mut e, t);
-        assert_eq!(e.slots[0].state, LeaseState::Parked, "two free slots cover it");
+        assert!(held_at(&e, 0), "two free slots cover it");
 
-        // Compute contention evicts background: three normal turns ACTIVE on
-        // 4 slots put B_act (3) over H (2), so the background lease gives
-        // its slot back even though nothing is queued.
-        let mut e = eng(4);
-        busy(&mut e, 3, Class::Normal, t);
-        parked(&mut e, 3, "bg", Class::Background, t);
-        mark_evictions(&mut e, t);
-        assert_eq!(
-            e.slots[3].state,
-            LeaseState::Free,
-            "background gives the slot back under compute contention"
-        );
-        // One normal active (B_act 1 ≤ H 2) is the same picture without the
-        // contention: the background park stands.
-        let mut e = eng(4);
-        busy(&mut e, 1, Class::Normal, t);
-        parked(&mut e, 3, "bg", Class::Background, t);
-        mark_evictions(&mut e, t);
-        assert_eq!(e.slots[3].state, LeaseState::Parked, "no contention, no eviction");
-
-        // A lease holder waiting behind a gate contends for nothing: a low
-        // run start denied by admission owns its slot and triggers no
-        // eviction — a contender is queued AND lease-less.
+        // Nothing queued and no compute contention: nothing is evicted.
         let mut e = eng(2);
         busy(&mut e, 1, Class::Normal, t);
-        parked(&mut e, 1, "l", Class::Low, t);
+        held(&mut e, 1, "l", Class::Low, t);
         mark_evictions(&mut e, t);
-        assert_eq!(e.slots[1].state, LeaseState::Parked, "nothing is queued");
+        assert!(held_at(&e, 1), "nothing is queued");
     }
 
     #[test]
     fn evict_boost() {
         let t = t0();
-        // Direct: a boosted background reads the low rules — the normal
-        // turn that denies it unboosted only gives low its busy target.
+        // "`background` is never boosted": the flag changes nothing for it.
         let mut e = eng(8);
         busy(&mut e, 1, Class::Normal, t);
         add(&mut e, "bg", Class::Background);
         assert_eq!(code(run_start_admission(&e, &view(), &qreq("bg", t))), "higher_active");
         let mut r = qreq("bg", t);
         r.boosted = true;
-        assert_eq!(run_start_admission(&e, &view(), &r), Admit::Allow);
-        assert_eq!(e.sessions["bg"].class, Class::Background, "the label stays background");
+        assert_eq!(code(run_start_admission(&e, &view(), &r)), "higher_active");
 
         // The pass wires it: a low run start whose last run started past
         // low_boost_after_s is admitted as normal and the gate stops calling
@@ -1028,7 +1039,7 @@ mod tests {
             gate: PrefillGate,
         }
         impl PassHooks for Hooks {
-            fn mark_evictions(&self, e: &mut Engine, now: Instant) {
+            fn mark_evictions(&mut self, e: &mut Engine, now: Instant) {
                 mark_evictions(e, now);
             }
             fn admit_run_start(&self, e: &Engine, r: &QueuedRequest, c: Class) -> Admit {
@@ -1089,7 +1100,8 @@ mod tests {
         e.slots[1].ctx_tokens = 900;
         contender(&mut e, "n1", Class::Normal, t);
         mark_evictions(&mut e, t);
-        assert_eq!(marked(&e), vec![1], "tool wait goes first even at 900 ctx");
+        assert_eq!(e.slots[1].state, LeaseState::Free, "tool wait goes first even at 900 ctx");
+        assert!(marked(&e).is_empty());
 
         // Two tool waits: the smaller context loses.
         let mut e = eng(2);
@@ -1102,7 +1114,8 @@ mod tests {
         e.slots[1].ctx_tokens = 100;
         contender(&mut e, "n1", Class::Normal, t);
         mark_evictions(&mut e, t);
-        assert_eq!(marked(&e), vec![1], "smallest context goes first");
+        assert_eq!(e.slots[1].state, LeaseState::Free, "smallest context goes first");
+        assert_eq!(e.slots[0].state, LeaseState::Held);
 
         // Equal state and ctx: the latest run start goes first.
         let mut e = eng(2);
@@ -1176,7 +1189,9 @@ mod tests {
         busy(&mut e, 1, Class::Normal, t);
         add(&mut e, "lo", Class::Low);
         add(&mut e, "nn", Class::Normal);
-        e.sessions.get_mut("lo").unwrap().last_run_start = Some(t - Duration::from_secs(14_400));
+        let s = e.sessions.get_mut("lo").unwrap();
+        s.last_run_start = Some(t - Duration::from_secs(14_400));
+        s.note_request(t, 0.0, false);
         let lo = qreq("lo", t);
         let nn = qreq("nn", at(t, 5));
         e.queue.push_back(nn);
@@ -1230,8 +1245,8 @@ mod tests {
     #[test]
     fn admission_bypass() {
         let t = t0();
-        // A stored decision with bypass_admission skips rules 1–2 like the
-        // header (it still eats the cold-prefill cap).
+        // A stored decision with bypass_admission skips the load and KV
+        // rules (it still eats the cold-prefill cap).
         let mut e = eng(4);
         busy(&mut e, 4, Class::Normal, t);
         add(&mut e, "vip", Class::Background);
@@ -1239,8 +1254,8 @@ mod tests {
         v.fallback = false;
         v.capacity_tokens = 100_000;
         v.kv_headroom_tokens = Some(0);
-        v.forget_classes = vec![Class::Normal];
-        assert_eq!(code(run_start_admission(&e, &v, &qreq("vip", t))), "kv_headroom");
+        v.warm = peers(&[Class::Normal]);
+        assert_eq!(code(run_start_admission(&e, &v, &qreq("vip", t))), "higher_active");
         let policy = crate::scheduler::policy::policy_by_name("default", &e.settings)
             .expect("the default policy exists");
         let mut d = policy.decide(&crate::scheduler::policy::PolicyContext::for_class(Class::Normal));
@@ -1251,7 +1266,7 @@ mod tests {
         assert_eq!(
             run_start_admission(&e, &v, &qreq("vip", t)),
             Admit::Allow,
-            "the decision's bypass skips rules 1-2"
+            "the decision's bypass skips load and KV"
         );
         let mut big = qreq("vip", t);
         big.uncached_tokens = 60_001;
@@ -1315,14 +1330,14 @@ mod tests {
         let t = t0();
         let mut e = eng(4);
         busy(&mut e, 3, Class::Normal, t);
-        parked(&mut e, 3, "bg", Class::Background, t);
+        held(&mut e, 3, "bg", Class::Background, t);
         mark_evictions(&mut e, t);
         assert_eq!(e.slots[3].state, LeaseState::Free);
         let mut e = eng(4);
         busy(&mut e, 2, Class::Normal, t);
-        parked(&mut e, 3, "bg", Class::Background, t);
+        held(&mut e, 3, "bg", Class::Background, t);
         mark_evictions(&mut e, t);
-        assert_eq!(e.slots[3].state, LeaseState::Parked, "B_act = H is no contention");
+        assert_eq!(e.slots[3].state, LeaseState::Held, "B_act = H is no contention");
     }
 
     #[test]
@@ -1333,7 +1348,7 @@ mod tests {
         let t = t0();
         let mut e = eng(4);
         busy(&mut e, 3, Class::Normal, t);
-        parked(&mut e, 3, "bg", Class::Background, t);
+        held(&mut e, 3, "bg", Class::Background, t);
         contender(&mut e, "n4", Class::Normal, t);
         mark_evictions(&mut e, t);
         assert_eq!(e.slots[3].state, LeaseState::Free);
@@ -1362,13 +1377,13 @@ mod tests {
         let t = t0();
         let mut e = eng(2);
         parked(&mut e, 0, "p", Class::Normal, t);
-        parked(&mut e, 1, "l", Class::Low, t);
+        held(&mut e, 1, "l", Class::Low, t);
         let mut r = qreq("p", t);
         r.run_start = false;
         r.mid_run = true;
         e.queue.push_back(r);
         mark_evictions(&mut e, t);
-        assert_eq!(e.slots[1].state, LeaseState::Parked, "the holder owns a slot already");
+        assert_eq!(e.slots[1].state, LeaseState::Held, "the holder owns a slot already");
     }
     #[test]
     fn admission_view_carries_ctx_and_growth() {
@@ -1377,8 +1392,8 @@ mod tests {
 
         // Task 2.4: the grant path fills the KV inputs — the warm growth of
         // normal-or-higher conversations — so the KV margin denies a low run
-        // start that no measured headroom protects. Σ growth 100k over a
-        // 100k pool puts the low margin at 125 % of the pool: nothing fits.
+        // start that no measured headroom protects. Σ growth 90k over a
+        // 100k pool puts the low margin at 112 % of the pool: nothing fits.
         use crate::scheduler::telemetry::{CacheModel, CapacitySource, EvictRule, KvMode};
         let r = crate::scheduler::registry::SchedulerRegistry::new();
         r.set_enabled(true);
@@ -1400,7 +1415,7 @@ mod tests {
             CapacitySource::PoolPositions,
             &r.settings(),
         );
-        model.note_turn("w", 60_000, 40_000, None, Instant::now());
+        model.note_turn("w", 60_000, 0, None, Instant::now());
         *rt.warm_model.lock_or_recover() = Some(model);
         drop(rt);
         // The warm conversation is on the engine now: its lease takes a slot.
@@ -1424,6 +1439,8 @@ mod tests {
             ),
             Some(true)
         );
+        // Its first turn grew the conversation by 90k.
+        r.note_completion("http://e", "w", 60_000, None, None, 90_000, None, 0);
         assert_eq!(
             r.grant(
                 "http://e",

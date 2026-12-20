@@ -154,6 +154,28 @@ Entries before the rename keep the names that were current at the time.
 
 ### Fixed
 
+- **The lease scheduler follows its spec on the production path.** Found by
+  comparing the spec with what a request really goes through:
+  - A finished `low` or `background` run no longer makes the engine loop spin:
+    an expired park grace is not a pending timer any more.
+  - The prefill gate frees at the first output of any kind, at the turn's end
+    and on a disconnect. Non-streaming and tool-call-only answers used to hold
+    the next large prefill for up to 120 s. `top` now skips the gate entirely.
+  - A steal no longer queues a request nobody sent, and the session whose slot
+    was borrowed gets one back when its own request returns.
+  - KV admission judges each request by its own size. `X-No-Kv-Guard` waives
+    the cache rule for the request that carries it and nothing else (it also
+    waived the load rule, and for every request queued beside it).
+  - An evicted run faces admission again when it resumes and then cannot be
+    stolen from for `evict_immunity_s`; a victim in a tool wait is evicted at
+    once; parked slots that are free to take cost no eviction budget.
+  - A `top` run start that waited `top_run_bound_s` really gets its `429`.
+  - Tool waits are measured up to the answer's arrival, the starvation boost
+    lasts the whole run, and fairness charges each engine of a pool in full.
+  - Missed warm guesses shrink the assumed cache capacity, and the engine card
+    shows the doubts about `HALOGEN_PROMPT_CACHE` and `HALOGEN_CACHE_EVICT`.
+  - Waste seconds are divided by the tokens processed, so reported waste rises
+    on partly cached prompts. Stall labels match the spec.
 - **The lease scheduler now serves the proxy, not just its tests.** A review
   of the merged scheduler found the production path bypassed it. The registry
   is now on by default with the documented defaults; a config `reload` pushes

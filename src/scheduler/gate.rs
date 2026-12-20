@@ -5,24 +5,25 @@
 //! Rules, checked in this order:
 //!
 //! 1. Small prefills (`P ≤ prefill_small_tokens`) bypass the gate entirely.
-//! 2. **Top rule** — blocked while a `top` turn is `ACTIVE`; during a `top`
+//! 2. A `top` prefill, or one whose decision carries `bypass_prefill_gate`,
+//!    never waits here: nothing the scheduler controls may hold `top` up. It
+//!    still occupies an idle gate, so lower prefills queue behind it.
+//! 3. **Top rule** — blocked while a `top` turn is `ACTIVE`; during a `top`
 //!    tool wait a lower prefill passes only when
-//!    `T_stall(P) ≤ T_rem(top) − top_prefill_margin_s`. A `top` request and a
-//!    request whose decision carries `bypass_prefill_gate` skip this rule
-//!    (D12: bypass skips ONLY this rule — one-at-a-time still applies).
-//!    This rule never force-passes.
-//! 3. **One at a time** per engine, ordered by rank: the pass visits requests
+//!    `T_stall(P) ≤ T_rem(top) − top_prefill_margin_s`. Never force-passes.
+//! 4. **One at a time** per engine, ordered by rank: the pass visits requests
 //!    in queue-rank order, and the first eligible one takes the gate; the
 //!    rest wait. After `prefill_gate_max_wait_s` waiting, a request passes
-//!    anyway (except under rule 2).
-//! 4. **Low/background bound** — unboosted `low`/`background` pass only when
+//!    anyway (except under the top rule).
+//! 5. **Low/background bound** — unboosted `low`/`background` pass only when
 //!    no `normal`-or-higher turn is `ACTIVE`, or their stall is under
-//!    `low_prefill_max_stall_s` (D12: this bounds both yielding classes).
+//!    `low_prefill_max_stall_s`.
 //!
-//! A gated request keeps its slot assignment: the pass grants the slot
-//! *before* consulting the gate only through this check, and a block here
-//! leaves engine state untouched — the request waits with
-//! `prefill_gate` / `prefill_gate_top` and its found slot stays unclaimed.
+//! A gated request keeps its slot assignment: a block leaves the lease state
+//! untouched, and the pass holds the slot for it (`Slot::gate_held_for`) so no
+//! lower-ranked request is assigned it. The gate frees on the first generated
+//! output, the end of the turn or a disconnect; [`PrefillGate::reconcile`]
+//! catches any other way a holder can lose its turn.
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -31,8 +32,7 @@ use crate::scheduler::engine::{Class, Engine, LeaseState, SessionId};
 use crate::scheduler::lease;
 use crate::scheduler::pass::{Gate, PassHooks, QueuedRequest, StallReason};
 
-/// A session marked long-prone-free... (see [`PrefillGate::check`]). One
-/// per-engine gate object: which session's big prefill is in flight, and
+/// One per-engine gate object (see [`PrefillGate::check`]): which session's big prefill is in flight, and
 /// since when each request waits at the gate.
 #[derive(Clone, Debug, Default)]
 pub struct PrefillGate {
@@ -87,6 +87,23 @@ impl PrefillGate {
         self.waiting.remove(session);
     }
 
+    /// Free the gate when its holder has no turn in flight any more (a stale
+    /// run, a removed slot): the pass calls this before it dispatches, so a
+    /// lost holder can never keep every other prefill waiting.
+    pub fn reconcile(&mut self, engine: &Engine) {
+        let gone = self.busy.as_ref().is_some_and(|(s, _)| {
+            !engine
+                .slots
+                .iter()
+                .any(|sl| sl.state == LeaseState::Active && sl.session.as_deref() == Some(s))
+        });
+        if gone {
+            self.busy = None;
+        }
+        self.waiting
+            .retain(|s, _| engine.queue.iter().any(|q| q.session == *s));
+    }
+
     /// May this dispatch's prefill start? `stall` is `T_stall` (tokens over
     /// the measured prefill rate, as in the steal test). Passes record the
     /// gate as busy (big prefills only) and clear the session's wait; blocks
@@ -107,9 +124,18 @@ impl PrefillGate {
         }
         let stall_s = stall(req.uncached_tokens as f64);
 
-        // Rule 2: top. A top request and a bypassing decision skip it; every
-        // block here is `prefill_gate_top` and never force-passes.
-        if class != Class::Top && !req.bypass_prefill_gate {
+        // Rule 2: `top` never waits at the gate.
+        if class == Class::Top || req.bypass_prefill_gate {
+            self.waiting.remove(&req.session);
+            if self.busy.is_none() {
+                self.busy = Some((req.session.clone(), now));
+            }
+            return Gate::Pass;
+        }
+
+        // Rule 3: top. Every block here is `prefill_gate_top` and never
+        // force-passes.
+        {
             if engine
                 .slots
                 .iter()
@@ -143,7 +169,7 @@ impl PrefillGate {
             }
         }
 
-        // Rules 3 + 4, both reporting `prefill_gate`.
+        // Rules 4 + 5, both reporting `prefill_gate`.
         let mut block = None;
         if let Some((busy, started)) = &self.busy {
             if busy != &req.session {
@@ -189,6 +215,10 @@ impl PrefillGate {
 }
 
 impl PassHooks for PrefillGate {
+    fn reconcile_gate(&mut self, engine: &Engine) {
+        self.reconcile(engine);
+    }
+
     fn prefill_gate(
         &mut self,
         engine: &Engine,
@@ -238,6 +268,8 @@ mod tests {
             max_queue_s: None,
             reclaim: false,
             uncached_tokens: tokens,
+            reserve_tokens: 0,
+            no_kv_guard: false,
             bypass_prefill_gate: false,
             boosted: false,
         }
@@ -370,7 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn bypass_skips_only_the_top_rule() {
+    fn bypass_skips_the_whole_gate() {
         let t = t0();
         let mut engine = eng(3);
         add(&mut engine, "boss", Class::Top);
@@ -381,11 +413,15 @@ mod tests {
         let mut g = PrefillGate::new();
         // Skips the top block...
         assert_eq!(g.check(&engine, &q, Class::Normal, t, &stall), Gate::Pass);
-        // ...but one-at-a-time still applies: a second bypasser waits behind q.
+        // ...and one-at-a-time: neither a bypasser nor `top` waits behind q.
         let mut r = req("r", at(t, 1), 50_000);
         r.bypass_prefill_gate = true;
-        assert_eq!(code_of(&g.check(&engine, &r, Class::Normal, t, &stall)), Some(StallReason::PrefillGate));
-        // The bypassed wait never force-passes under the top rule: even past
+        assert_eq!(g.check(&engine, &r, Class::Normal, t, &stall), Gate::Pass);
+        assert_eq!(g.check(&engine, &req("boss2", t, 50_000), Class::Top, t, &stall), Gate::Pass);
+        // A holder with no turn in flight frees the gate by itself.
+        g.reconcile(&engine);
+        assert!(g.busy.is_none(), "q never got a lease");
+        // A plain wait never force-passes under the top rule: even past
         // prefill_gate_max_wait_s a plain request under an ACTIVE top stays.
         let mut plain = PrefillGate::new();
         plain.waiting.insert("q".to_string(), t);

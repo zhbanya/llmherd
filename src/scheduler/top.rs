@@ -20,7 +20,7 @@
 use std::time::{Duration, Instant};
 
 use crate::scheduler::config::TopThrottle;
-use crate::scheduler::engine::{Class, Engine, LeaseState, SessionId};
+use crate::scheduler::engine::{Engine, LeaseState, SessionId};
 use crate::scheduler::lease;
 use crate::scheduler::pass::{PassHooks, QueuedRequest};
 use crate::scheduler::policy::{self, Capability, RunDecision};
@@ -62,26 +62,19 @@ fn needs_slot(engine: &Engine, session: &str) -> bool {
 
 /// The candidate slots of one tier for a `top` request at `top_level`: strictly
 /// lower levels only (`top` never preempts an equal or higher level), ordered
-/// lowest class first, then smallest `ctx_tokens` (cheapest to resume), then
-/// slot index.
+/// lowest level first, then smallest `ctx_tokens` (cheapest to resume), then
+/// slot index. A slot already reserved for another waiting `top` is taken.
 fn candidates(engine: &Engine, state: LeaseState, top_level: i32) -> Vec<usize> {
-    let mut v: Vec<(u8, u64, usize)> = engine
+    let mut v: Vec<(i32, u64, usize)> = engine
         .slots
         .iter()
-        .filter(|s| s.state == state)
+        .filter(|s| s.state == state && !s.top_reserved)
         .filter(|s| {
             s.session
                 .as_ref()
                 .is_some_and(|id| level_of(engine, id) < top_level)
         })
-        .map(|s| {
-            let class = engine
-                .sessions
-                .get(s.session.as_deref().unwrap_or_default())
-                .map(|x| x.class)
-                .unwrap_or(Class::Normal);
-            (class.level(), s.ctx_tokens, s.index)
-        })
+        .map(|s| (lease::slot_level(engine, s), s.ctx_tokens, s.index))
         .collect();
     v.sort_unstable();
     v.into_iter().map(|(_, _, idx)| idx).collect()
@@ -102,7 +95,7 @@ pub fn take_slot(engine: &mut Engine, session: &str, now: Instant) -> TopTake {
     if let Some(idx) = engine
         .slots
         .iter()
-        .filter(|s| s.state == LeaseState::Free)
+        .filter(|s| s.state == LeaseState::Free && !s.top_reserved)
         .min_by_key(|s| {
             (
                 if s.resident.as_deref() == Some(session) {
@@ -128,6 +121,9 @@ pub fn take_slot(engine: &mut Engine, session: &str, now: Instant) -> TopTake {
     //    holder loses the lease; its park waits under top_park_s protection.
     if let Some(idx) = candidates(engine, LeaseState::Held, top_level).into_iter().next() {
         let victim = engine.slots[idx].session.clone();
+        if let Some(id) = victim.as_deref() {
+            lease::note_evicted(engine, id, now);
+        }
         lease::park(engine, idx, now);
         let grace = engine.settings.top_park_s;
         let s = &mut engine.slots[idx];
@@ -263,6 +259,11 @@ impl TopControl {
                 s.top_reserved = false;
             }
         }
+        // So are the preemption marks: a `top` that got another slot, or left,
+        // must not cost the marked holder its lease.
+        for s in engine.slots.iter_mut() {
+            s.preempt_marked = false;
+        }
         let waiting: Vec<SessionId> = engine
             .queue
             .iter()
@@ -342,6 +343,7 @@ pub fn decide_run_start(engine: &mut Engine, session: &str) -> RunDecision {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scheduler::engine::Class;
     use crate::scheduler::config::SchedulerSettings;
     use crate::scheduler::lease;
     use crate::scheduler::pass::{
@@ -376,6 +378,8 @@ mod tests {
             max_queue_s: None,
             reclaim: false,
             uncached_tokens: 0,
+            reserve_tokens: 0,
+            no_kv_guard: false,
             bypass_prefill_gate: false,
             boosted: false,
         }
@@ -804,5 +808,40 @@ mod tests {
         pass(&mut engine, &mut top, t, &mut sink);
         assert_eq!(sink.dispatched, vec![("top".to_string(), 0)]);
         assert_eq!(top.reserved(), &[] as &[usize]);
+    }
+
+    /// Two waiting `top` requests never count on the same slot, and a
+    /// preemption mark goes once the `top` it was set for got another slot.
+    #[test]
+    fn two_tops_reserve_two_slots_and_marks_are_re_decided() {
+        let t = t0();
+        let mut engine = eng(2);
+        for id in ["t1", "t2"] {
+            add(&mut engine, id, Class::Top);
+        }
+        for (i, id) in ["n1", "n2"].iter().enumerate() {
+            add(&mut engine, id, Class::Normal);
+            lease::dispatch_turn(&mut engine, i, id, t);
+            lease::hold_for_tools(&mut engine, i, t, 600.0, 600.0);
+        }
+        engine.queue.push_back(run_start(req("t1", t)));
+        engine.queue.push_back(run_start(req("t2", t)));
+        let mut top = TopControl::new();
+        assert_eq!(
+            top.handle(&mut engine, t),
+            vec![TopTake::Parked(0), TopTake::Parked(1)]
+        );
+
+        let mut engine = eng(1);
+        add(&mut engine, "t1", Class::Top);
+        add(&mut engine, "n1", Class::Normal);
+        lease::dispatch_turn(&mut engine, 0, "n1", t);
+        engine.queue.push_back(run_start(req("t1", t)));
+        let mut top = TopControl::new();
+        top.handle(&mut engine, t);
+        assert!(engine.slots[0].preempt_marked);
+        engine.queue.clear();
+        top.handle(&mut engine, at(t, 1));
+        assert!(!engine.slots[0].preempt_marked, "nobody waits for it any more");
     }
 }

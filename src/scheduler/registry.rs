@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::lock::LockExt;
-use crate::scheduler::admit::{Admission, AdmissionView};
+use crate::scheduler::admit::{Admission, AdmissionView, WarmPeer};
 use crate::config::SchedulerMode;
 use crate::scheduler::config::{resolve_scheduler, SchedulerKind, SchedulerSettings};
 use crate::scheduler::engine::{Engine, LeaseState, SessionId};
@@ -65,9 +65,9 @@ pub struct SchedulerState {
     /// Completed tool waits per session and tool (the prediction's memory).
     pub waits: ToolWaitHistory,
     /// The open tool wait of a session: the tool names from the response
-    /// that started the wait, its bound, and when it started. Cleared when
-    /// the answering request completes (`note_wait_end`) — the only path
-    /// that records a `Completed` sample.
+    /// that started the wait, its bound, and when it started. Closed when
+    /// the answering request ARRIVES: the wait is what the tool took, not the
+    /// queueing and generation that follow.
     pub wait_pending: HashMap<SessionId, (Vec<String>, f64, Instant)>,
     /// The one stall each queued request carries after the latest pass.
     pub stalls: HashMap<SessionId, StallEntry>,
@@ -101,6 +101,35 @@ impl SchedulerState {
             queue_full: None,
             waste: Waste::new(settings, Instant::now()),
             measured: EngineRates::new(),
+        }
+    }
+
+    /// Close `session`'s open tool wait, if any: its answer arrived, or it
+    /// never will (`end`). An answer after the hard deadline counts as a
+    /// deadline pass, whatever the caller saw.
+    fn close_wait(&mut self, session: &str, end: WaitEnd, now: Instant) {
+        let Some((tools, timeout_s, started)) = self.wait_pending.remove(session) else {
+            return;
+        };
+        let actual = now.saturating_duration_since(started).as_secs_f64();
+        let deadline = timeout_s + self.engine.settings.network_grace_s as f64;
+        let end = if end == WaitEnd::Completed && actual > deadline {
+            WaitEnd::Deadline
+        } else {
+            end
+        };
+        let names: Vec<&str> = tools.iter().map(String::as_str).collect();
+        self.waits
+            .note_wait_end(session, &names, timeout_s, actual, end);
+    }
+
+    /// The prefill rate every cost is computed at: measured by completions
+    /// once any was observed, the polled view's (seeded) rate until then.
+    fn prefill_rate(&self, view: &AdmissionView) -> f64 {
+        if self.measured.prefill_measured() {
+            self.measured.prefill_rate()
+        } else {
+            view.prefill_tok_s
         }
     }
 }
@@ -146,8 +175,24 @@ impl PassHooks for ProdHooks<'_> {
         }
     }
 
-    fn mark_evictions(&self, engine: &mut Engine, now: Instant) {
+    fn mark_evictions(&mut self, engine: &mut Engine, now: Instant) {
+        // A HELD victim is evicted on the spot: attribute its next re-prefill.
+        let held: Vec<(usize, SessionId)> = engine
+            .slots
+            .iter()
+            .filter(|s| s.state == LeaseState::Held)
+            .filter_map(|s| s.session.clone().map(|id| (s.index, id)))
+            .collect();
         self.adm.mark_evictions(engine, now);
+        for (i, sess) in held {
+            if engine.slots[i].state == LeaseState::Free {
+                self.waste.note_cause(&sess, Cause::Evict, now);
+            }
+        }
+    }
+
+    fn reconcile_gate(&mut self, engine: &Engine) {
+        self.gate.reconcile(engine);
     }
 
     fn top_throttle(
@@ -184,52 +229,10 @@ impl PassHooks for ProdHooks<'_> {
     }
 }
 
-/// The classes one admission would make the engine forget (task 2.4): the
-/// requester's reservation does not fit the measured headroom, so the model
-/// evicts its LRU entries, in its own order, until the reservation fits.
-/// The KV rule's LRU escape checks these classes (spec "KV headroom
-/// margin"). `Vec::new()` when nothing must go or the headroom is unknown.
-fn forget_plan(
-    model: &CacheModel,
-    engine: &Engine,
-    requester: &str,
-    view: &AdmissionView,
-) -> Vec<crate::scheduler::engine::Class> {
-    let Some(headroom) = view.kv_headroom_tokens else {
-        return Vec::new();
-    };
-    let reserve = view.ctx_tokens.saturating_add(view.max_tokens);
-    if reserve == 0 || headroom >= reserve {
-        return Vec::new();
-    }
-    let mut deficit = reserve - headroom;
-    let mut classes = Vec::new();
-    // `warm()` lists most-recently-used first; the model forgets at the tail.
-    let lru: Vec<&_> = model.warm().collect();
-    for e in lru.into_iter().rev() {
-        if e.session == requester {
-            continue;
-        }
-        classes.push(
-            engine
-                .sessions
-                .get(&e.session)
-                .map(|s| s.class)
-                .unwrap_or(crate::scheduler::engine::Class::Normal),
-        );
-        deficit = deficit.saturating_sub(e.reservation());
-        if deficit == 0 {
-            break;
-        }
-    }
-    classes
-}
-
 /// The KV/rate reading admission runs on, refreshed from telemetry.
 fn admission_view(telemetry: &EngineTelemetry) -> AdmissionView {
     AdmissionView {
         fallback: !telemetry.halogen(),
-        no_kv_guard: false,
         headroom_tight: telemetry.headroom_tight(),
         kv_free_pct: telemetry.kv_free_pct.map(|p| p as f64),
         kv_headroom_tokens: telemetry
@@ -241,10 +244,8 @@ fn admission_view(telemetry: &EngineTelemetry) -> AdmissionView {
             .as_ref()
             .map(|c| c.pool_positions)
             .unwrap_or(0),
-        ctx_tokens: 0,
-        max_tokens: 0,
         warm_growth_high: 0.0,
-        forget_classes: Vec::new(),
+        warm: Vec::new(),
         prefill_tok_s: telemetry.rates.prefill_rate(),
     }
 }
@@ -274,6 +275,36 @@ fn throttle_waiters(stalls: &HashMap<SessionId, StallEntry>) -> usize {
         .values()
         .filter(|(r, _)| *r == StallReason::TopThrottle)
         .count()
+}
+
+/// The engine-wide admission view of one pass: the last polled counters, the
+/// measured prefill rate, and what the cache model says about the warm
+/// conversations. Every pass builds it, whichever event ran the pass, and each
+/// queued request brings its own reservation — so a run refused on arrival is
+/// judged by the same numbers when the timer asks again.
+fn pass_view(rt: &EngineRuntime, st: &SchedulerState) -> AdmissionView {
+    let mut view = rt.view.lock_or_recover().clone();
+    view.prefill_tok_s = st.prefill_rate(&view);
+    if let Some(model) = rt.warm_model.lock_or_recover().as_ref() {
+        // `warm()` lists most-recently-used first; the model forgets at the tail.
+        view.warm = model
+            .warm()
+            .map(|e| WarmPeer {
+                session: e.session.clone(),
+                class: st.engine.effective_class(&e.session),
+                reservation: e.reservation(),
+            })
+            .collect();
+        view.warm.reverse();
+        view.warm_growth_high = view
+            .warm
+            .iter()
+            .filter(|p| p.class.is_normal_or_higher())
+            .filter_map(|p| st.engine.sessions.get(&p.session))
+            .map(|s| s.expected_growth())
+            .sum();
+    }
+    view
 }
 
 /// One scheduling pass on one engine state: run it, refresh the stall map,
@@ -307,17 +338,13 @@ fn run_pass_state(
             )
         })
         .collect();
+    let prefill_rate = st.prefill_rate(view);
     let mut hooks = ProdHooks {
         top: &mut st.top,
         waste: &mut st.waste,
         adm: Admission::new(view.clone()),
         gate: &mut st.gate,
-        // Measured completion rate first, the polled view's rate until then.
-        prefill_rate: if st.measured.prefill_measured() {
-            st.measured.prefill_rate()
-        } else {
-            view.prefill_tok_s
-        },
+        prefill_rate,
     };
     // The pool ledger locks after the engine (design D3's lock order).
     let pool = Arc::clone(&st.pool);
@@ -336,7 +363,6 @@ fn run_pass_state(
         st.waste.note_steal(victim, *predicted);
     }
     for (session, _) in &out.dispatched {
-        st.waste.note_dispatch(session, now);
         if let Some((class, arrived)) = pre.get(session) {
             st.waste
                 .note_queue_wait(*class, now.saturating_duration_since(*arrived).as_secs_f64());
@@ -425,6 +451,17 @@ impl EngineRuntime {
                     };
                     CacheModel::new(mode, rule, cap, source, &sched_settings)
                 });
+                // `/cache` can start answering after the model was built, and
+                // the engine can come back with another pool size. A missed
+                // poll changes nothing: the last good shape stands.
+                if tel.halogen() {
+                    model.reconfigure(
+                        KvMode::SharedPool,
+                        EvictRule::HalogenKeepNewest,
+                        cap,
+                        source,
+                    );
+                }
                 if let Some(c) = &tel.cache {
                     model.note_cache_counters(c);
                 }
@@ -442,10 +479,24 @@ impl EngineRuntime {
         let wm = self.warm_model.lock_or_recover();
         let entry = wm.as_ref().and_then(|m| m.entry_limit_suggestion());
         drop(wm);
-        let accuracy = self.state.lock_or_recover().waste.warm_accuracy();
+        let halogen = !self.view.lock_or_recover().fallback;
+        let st = self.state.lock_or_recover();
+        // Startup values the proxy cannot read, doubted only where the engine
+        // reports the counters that show the symptom.
+        let warnings: Vec<&'static str> = if halogen {
+            st.waste
+                .calib()
+                .warnings()
+                .into_iter()
+                .map(|w| w.message())
+                .collect()
+        } else {
+            Vec::new()
+        };
         serde_json::json!({
             "entry_limit_suggestion": entry,
-            "warm_accuracy": accuracy,
+            "warm_accuracy": st.waste.warm_accuracy(),
+            "warnings": warnings,
         })
     }
 
@@ -484,8 +535,8 @@ impl EngineRuntime {
 
     /// Run one scheduling pass with the last good view and a throwaway sink.
     pub fn run_pass(&self, now: Instant) -> PassOutcome {
-        let view = self.view.lock_or_recover().clone();
         let mut st = self.state.lock_or_recover();
+        let view = pass_view(self, &st);
         let out = run_pass_state(&mut st, &view, now, &mut SinkRun::default());
         // Housekeeping on the way out (task 9.2, D9): finished one-turn
         // sessions leave the map once nobody could come back for them.
@@ -521,7 +572,7 @@ pub struct GrantReq<'a> {
     pub run_start: bool,
     /// Whether the warm estimate believes the prompt is cached.
     pub warm: bool,
-    /// Uncached prompt tokens `P` (0 until measured).
+    /// Uncached prompt tokens `P`: the whole prompt for a cold request.
     pub uncached_tokens: u64,
     /// `X-Max-Queue-Seconds` bound for a yielding run start.
     pub max_queue_s: Option<Duration>,
@@ -536,6 +587,105 @@ pub struct GrantReq<'a> {
     pub no_kv_guard: bool,
 }
 
+/// A request arrived: file its session, close the tool wait it answers, fix the
+/// run's policy decision at a run start, and queue it.
+fn enqueue(st: &mut SchedulerState, req: &GrantReq<'_>, now: Instant) {
+    let session = req.session;
+    // A tool result ends the wait it answers; a new prompt in the middle of one
+    // says nothing about how long the tool takes.
+    st.close_wait(
+        session,
+        if req.run_start {
+            WaitEnd::Disconnect
+        } else {
+            WaitEnd::Completed
+        },
+        now,
+    );
+    st.waste.note_return(session, now);
+    let tenant = if req.tenant.is_empty() {
+        session
+    } else {
+        req.tenant
+    };
+    // A retry inside `Retry-After` + grace keeps its queue place: the claimed
+    // place hands back the arrival the skip remembered.
+    let arrived_at = if !req.run_id.is_empty() && st.places.claim(session, req.run_id, now) {
+        st.skip_positions
+            .remove(&(session.to_string(), req.run_id.to_string()))
+            .unwrap_or(now)
+    } else {
+        now
+    };
+    // The lease this session lost to a steal, if the borrower still has it: the
+    // lender ranks first in its class and may claim it back.
+    let reclaim = lease::borrowed_slot(&st.engine, session).is_some();
+    let policy = crate::scheduler::policy::policy_by_name(
+        &st.engine.settings.policy,
+        &st.engine.settings,
+    )
+    .unwrap_or_else(|_| crate::scheduler::policy::DefaultPolicy::new(&st.engine.settings));
+    let sess = st.engine.session_mut(session, req.class);
+    sess.tenant = tenant.to_string();
+    if req.run_start {
+        // The body says a new run starts even when the last one never closed
+        // (an interrupted tool wait): close it, so the new run gets its own
+        // class, decision, clock and boost.
+        if sess.state != crate::scheduler::engine::SessionState::Idle {
+            sess.finish_run(now);
+        }
+        sess.class = req.class;
+    }
+    sess.note_request(now, 0.0, req.warm);
+    // The run's policy decision is fixed at run start: rank, eviction, steal and
+    // gate bypass compare its fields from here on, not the bare class.
+    if let Some(run) = sess.run.as_mut()
+        && run.decision.is_none()
+    {
+        use crate::scheduler::policy::{PolicyContext, PriorityPolicy};
+        let d = policy.decide(&PolicyContext {
+            tenant,
+            fairness_group: req.fairness_group,
+            ..PolicyContext::for_class(sess.class)
+        });
+        sess.fairness_group = d.fairness_group.clone();
+        run.decision = Some(d);
+    }
+    let run = sess.run.as_ref();
+    // What this request newly reserves in the pool (spec "KV headroom margin"):
+    // a cold start its context plus `max_tokens`, a warm one its expected
+    // growth, never less than the new prompt tokens it is known to bring.
+    let reserve_tokens = if req.warm {
+        (sess.expected_growth().ceil() as u64).max(req.uncached_tokens)
+    } else {
+        sess.ctx_tokens
+            .max(req.uncached_tokens)
+            .saturating_add(req.max_tokens)
+    };
+    let queued = QueuedRequest {
+        session: session.to_string(),
+        tenant: tenant.to_string(),
+        fairness_group: sess.fairness_group.clone(),
+        arrived_at,
+        mid_run: !req.run_start,
+        run_start: req.run_start,
+        warm: req.warm,
+        max_queue_s: req.max_queue_s,
+        reclaim,
+        uncached_tokens: req.uncached_tokens,
+        reserve_tokens,
+        no_kv_guard: req.no_kv_guard,
+        bypass_prefill_gate: run
+            .and_then(|r| r.decision.as_ref())
+            .map_or(sess.class == crate::scheduler::engine::Class::Top, |d| {
+                d.capabilities.bypass_prefill_gate
+            }),
+        boosted: !req.run_start && run.is_some_and(|r| r.boosted),
+    };
+    st.queue_full = None;
+    st.engine.queue.push_back(queued);
+}
+
 /// The scheduler registry: lease-mode engines keyed by url, owned by
 /// `AppState`. `sync_backend` is the control loop's entry (slot probe →
 /// `resolve_scheduler`); `kind_of` answers the dispatcher's per-backend
@@ -544,9 +694,9 @@ pub struct GrantReq<'a> {
 pub struct SchedulerRegistry {
     engines: Mutex<HashMap<String, Arc<EngineRuntime>>>,
     settings: Mutex<SchedulerSettings>,
-    /// Off until the config carries scheduler settings; with it off every
-    /// backend resolves `Fair` and dispatch schedules exactly as before the
-    /// scheduler existed.
+    /// Whether lease mode is available at all. `main` switches it on at
+    /// startup, with default settings when the config carries none; off (a
+    /// bare registry, tests) every backend resolves `Fair`.
     enabled: AtomicBool,
     /// The one default pool's fairness ledger (D3): every engine of this
     /// registry shares it; a second pool would carry its own.
@@ -684,7 +834,6 @@ impl SchedulerRegistry {
         let session = req.session;
         let rt = self.get(url)?;
         let now = Instant::now();
-        let view = rt.view.lock_or_recover().clone();
         let granted = {
             let st = &mut *rt.state.lock_or_recover();
             // Resume path: a pass this seam ran earlier — or the engine
@@ -706,118 +855,14 @@ impl SchedulerRegistry {
                 .fold(&st.engine, throttle_waiters(&st.stalls), now);
             // The warm guess rides with the request: the completion scores it.
             st.waste.note_guess(session, req.warm);
-            let mut view = view;
-            view.no_kv_guard = req.no_kv_guard;
-            // Measured KV inputs (task 2.4, design D2): the session's last
-            // context (a cold prompt's size stands in), the request's own
-            // reservation, the warm growth the margin protects, and the
-            // classes this admission would displace.
-            let known_ctx = st
-                .engine
-                .sessions
-                .get(session)
-                .map(|s| s.ctx_tokens)
-                .unwrap_or(0);
-            view.ctx_tokens = known_ctx.max(if req.warm { 0 } else { req.uncached_tokens });
-            view.max_tokens = req.max_tokens;
-            {
-                let wm = rt.warm_model.lock_or_recover();
-                if let Some(model) = wm.as_ref() {
-                    view.warm_growth_high = model
-                        .warm()
-                        .filter(|e| {
-                            st.engine
-                                .sessions
-                                .get(&e.session)
-                                .is_some_and(|s| s.class.is_normal_or_higher())
-                        })
-                        .map(|e| e.reservation())
-                        .sum::<u64>() as f64;
-                    view.forget_classes = forget_plan(model, &st.engine, session, &view);
-                }
-            }
-            st.engine.session_mut(session, req.class);
-            let sid = session.to_string();
-            {
-                let sess = st.engine.sessions.get_mut(&sid).expect("session exists");
-                sess.tenant = if req.tenant.is_empty() {
-                    sid.clone()
-                } else {
-                    req.tenant.to_string()
-                };
-                if !req.fairness_group.is_empty() {
-                    sess.fairness_group = req.fairness_group.to_string();
-                }
-            }
-            // A retry inside `Retry-After` + grace keeps its queue place:
-            // the claimed place hands back the arrival the skip remembered.
-            let arrived = if !req.run_id.is_empty() && st.places.claim(session, req.run_id, now) {
-                st.skip_positions
-                    .remove(&(sid.clone(), req.run_id.to_string()))
-                    .unwrap_or(now)
+            // The dispatcher asks again on every scheduler event while the
+            // request waits; only its first ask is an arrival.
+            if let Some(q) = st.engine.queue.iter_mut().find(|q| q.session == session) {
+                q.warm = req.warm;
             } else {
-                now
-            };
-            st.engine
-                .sessions
-                .get_mut(&sid)
-                .expect("session exists")
-                .note_request(now, 0.0, req.warm);
-            // The run's policy decision is fixed at run start (task 2.5,
-            // design D2): rank, eviction, steal and gate bypass compare the
-            // decision's fields from here on, not the bare class.
-            if req.run_start {
-                use crate::scheduler::policy::PriorityPolicy;
-                let policy = crate::scheduler::policy::policy_by_name(
-                    &st.engine.settings.policy,
-                    &st.engine.settings,
-                )
-                .unwrap_or_else(|_| {
-                    crate::scheduler::policy::DefaultPolicy::new(&st.engine.settings)
-                });
-                let d =
-                    policy.decide(&crate::scheduler::policy::PolicyContext::for_class(req.class));
-                if let Some(run) = st
-                    .engine
-                    .sessions
-                    .get_mut(&sid)
-                    .and_then(|s| s.run.as_mut())
-                {
-                    run.decision = Some(d);
-                }
+                enqueue(st, req, now);
             }
-            if !st.engine.queue.iter().any(|q| q.session == sid) {
-                st.queue_full = None;
-                st.engine.queue.push_back(QueuedRequest {
-                    session: sid.clone(),
-                    tenant: if req.tenant.is_empty() {
-                        sid.clone()
-                    } else {
-                        req.tenant.to_string()
-                    },
-                    fairness_group: if req.fairness_group.is_empty() {
-                        "default".to_string()
-                    } else {
-                        req.fairness_group.to_string()
-                    },
-                    arrived_at: arrived,
-                    mid_run: !req.run_start,
-                    run_start: req.run_start,
-                    warm: req.warm,
-                    max_queue_s: req.max_queue_s,
-                    reclaim: false,
-                    uncached_tokens: req.uncached_tokens,
-                    bypass_prefill_gate: st
-                        .engine
-                        .sessions
-                        .get(&sid)
-                        .and_then(|s| s.run.as_ref())
-                        .and_then(|r| r.decision.as_ref())
-                        .map(|d| d.capabilities.bypass_prefill_gate)
-                        .unwrap_or(req.class == crate::scheduler::engine::Class::Top),
-                    boosted: false,
-                });
-            }
+            let view = pass_view(&rt, st);
             let mut sink = SinkRun::default();
             run_pass_state(st, &view, now, &mut sink);
             if sink.grants.contains(session) {
@@ -894,8 +939,7 @@ impl SchedulerRegistry {
         );
     }
 
-    /// The full turn-end event (task 2.5): first close any open tool wait
-    /// (a `Completed` sample enters the history), then hold with the REAL
+    /// The full turn-end event (task 2.5): free the prefill gate, then hold with the REAL
     /// prediction ([`predict::hold_with_prediction`]: `X-Tool-Timeout` and
     /// the per-tool medians, no timeout/2 placeholder) or park on run end,
     /// then apply the turn-boundary marks (evict / preempt / reclaim) — a
@@ -913,23 +957,13 @@ impl SchedulerRegistry {
             return;
         };
         let now = Instant::now();
-        let view = rt.view.lock_or_recover().clone();
         {
             let st = &mut *rt.state.lock_or_recover();
             st.waste
                 .fold(&st.engine, throttle_waiters(&st.stalls), now);
-            // The answering request completed: its tool wait is over, and it
-            // was long enough to sample (a Completed end only).
-            if let Some((wait_tools, timeout_s, started)) = st.wait_pending.remove(session) {
-                let names: Vec<&str> = wait_tools.iter().map(String::as_str).collect();
-                st.waits.note_wait_end(
-                    session,
-                    &names,
-                    timeout_s,
-                    now.saturating_duration_since(started).as_secs_f64(),
-                    WaitEnd::Completed,
-                );
-            }
+            // Whatever the response looked like — streamed, whole, an upstream
+            // error — its prefill is over.
+            st.gate.note_prefill_done(session);
             if let Some(s) = st.engine.sessions.get_mut(session) {
                 s.note_response(now, had_tool_calls, ctx_tokens);
             }
@@ -974,12 +1008,13 @@ impl SchedulerRegistry {
                     }
                 }
             }
+            let view = pass_view(&rt, st);
             run_pass_state(st, &view, now, &mut SinkRun::default());
         }
         rt.kicked.notify_waiters();
     }
 
-    /// The first token arrived: the prefill gate's busy holder is done
+    /// The first output arrived: the prefill gate's busy holder is done
     /// (gate rule: one prefill at a time), and the lease has produced output
     /// — the stale-run safety net stands down. Safe to call for any session.
     pub fn note_prefill_done(&self, url: &str, session: &str) {
@@ -1012,20 +1047,21 @@ impl SchedulerRegistry {
             return;
         };
         let now = Instant::now();
-        let view = rt.view.lock_or_recover().clone();
         {
             let st = &mut *rt.state.lock_or_recover();
             st.waste
                 .fold(&st.engine, throttle_waiters(&st.stalls), now);
-            if let Some((wait_tools, timeout_s, started)) = st.wait_pending.remove(session) {
-                let names: Vec<&str> = wait_tools.iter().map(String::as_str).collect();
-                st.waits.note_wait_end(
-                    session,
-                    &names,
-                    timeout_s,
-                    now.saturating_duration_since(started).as_secs_f64(),
-                    WaitEnd::Disconnect,
-                );
+            st.close_wait(session, WaitEnd::Disconnect, now);
+            st.gate.note_prefill_done(session);
+            // A client that left the queue before its run got a slot did not
+            // run: its starvation clock must not restart.
+            let never_ran = st
+                .engine
+                .queue
+                .iter()
+                .any(|q| q.session == session && q.run_start);
+            if never_ran && let Some(s) = st.engine.sessions.get_mut(session) {
+                s.abandon_run_start(now);
             }
             let _ = lease::disconnect(&mut st.engine, session, now);
             if let Some(s) = st.engine.sessions.get_mut(session) {
@@ -1033,6 +1069,7 @@ impl SchedulerRegistry {
             }
             st.engine.queue.retain(|q| q.session != session);
             st.stalls.remove(session);
+            let view = pass_view(&rt, st);
             run_pass_state(st, &view, now, &mut SinkRun::default());
         }
         rt.kicked.notify_waiters();
@@ -1058,14 +1095,18 @@ impl SchedulerRegistry {
             let st = &mut *rt.state.lock_or_recover();
             st.waste
                 .fold(&st.engine, throttle_waiters(&st.stalls), now);
-            let arrived = st
+            let (arrived, run_start) = st
                 .engine
                 .queue
                 .iter()
                 .find(|q| q.session == session)
-                .map(|q| q.arrived_at)
-                .unwrap_or(now);
+                .map_or((now, false), |q| (q.arrived_at, q.run_start));
             st.engine.queue.retain(|q| q.session != session);
+            // The run never started: a retry starts it afresh, with its own
+            // clock (a `top` run's bound would otherwise refuse every retry).
+            if run_start && let Some(s) = st.engine.sessions.get_mut(session) {
+                s.abandon_run_start(now);
+            }
             st.stalls.remove(session);
             if !run_id.is_empty() {
                 st.places.note_skipped(session, run_id, now, retry_after);
@@ -1078,8 +1119,8 @@ impl SchedulerRegistry {
         rt.kicked.notify_waiters();
     }
 
-    /// Whether a queued request is past its `X-Max-Queue-Seconds` and not
-    /// boosted — the dispatcher's cue to answer it (harness give-up rule;
+    /// Whether a queued request is past its `X-Max-Queue-Seconds` (and not
+    /// boosted), or a `top` run start past its `top_run_bound_s` — the dispatcher's cue to answer it (harness give-up rule;
     /// the pass only reports the intent, the dispatcher delivers the answer).
     pub fn give_up_ready(&self, url: &str, session: &str) -> bool {
         self.get(url).is_some_and(|rt| {
@@ -1087,9 +1128,10 @@ impl SchedulerRegistry {
             let now = Instant::now();
             st.engine.queue.iter().any(|q| {
                 q.session == session
-                    && !q.boosted
-                    && q.max_queue_s
-                        .is_some_and(|b| now.saturating_duration_since(q.arrived_at) >= b)
+                    && ((!q.boosted
+                        && q.max_queue_s
+                            .is_some_and(|b| now.saturating_duration_since(q.arrived_at) >= b))
+                        || crate::scheduler::top::run_bound_expired(&st.engine, q, now).is_some())
             })
         })
     }
@@ -1305,9 +1347,9 @@ impl SchedulerRegistry {
         let Some(rt) = self.get(url) else {
             return;
         };
-        let rate = rt.view.lock_or_recover().prefill_tok_s;
         let now = Instant::now();
         let mut st = rt.state.lock_or_recover();
+        let rate = st.prefill_rate(&rt.view.lock_or_recover());
         let decode_rate = gen_secs
             .filter(|g| *g > 0.0)
             .map(|g| completion as f64 / g);
@@ -1331,7 +1373,20 @@ impl SchedulerRegistry {
             && let Some(gs) = gen_secs.filter(|g| *g > 0.0)
         {
             let streams = st.engine.b_act().max(1);
-            st.measured.observe_decode(streams, completion as f64, gs);
+            // The meter holds the ENGINE's total at this stream count; one turn
+            // measured its own share of it.
+            st.measured
+                .observe_decode(streams, completion as f64 * streams as f64, gs);
+        }
+        // Where the cache hit ended, against where the last prompt ended.
+        let prev_prompt = st.engine.sessions.get(session).map_or(0, |s| s.last_prompt);
+        if prev_prompt > 0
+            && let Some(hit) = cached_hit
+        {
+            st.waste.calib_mut().note_cache_n(hit, prev_prompt);
+        }
+        if let Some(s) = st.engine.sessions.get_mut(session) {
+            s.note_prompt(prompt, completion);
         }
         // Warm model (task 2.3): the completion teaches the cache model the
         // turn's context and its asked-for reservation.
@@ -1352,6 +1407,15 @@ impl SchedulerRegistry {
             prefill_rate: rate,
             decode_rate,
         });
+        // The score just taken may have moved the trusted capacity, and the
+        // turn moved the measured ceiling: both bound the warm window.
+        if let Some(m) = rt.warm_model.lock_or_recover().as_mut() {
+            let ceiling = m.warm_capacity();
+            if m.kv_mode == KvMode::SharedPool && ceiling > 0 {
+                st.waste.calib_mut().set_measured_max(ceiling);
+                m.set_warm_limit(st.waste.calib().capacity());
+            }
+        }
     }
 }
 
@@ -1512,13 +1576,13 @@ mod tests {
         rt1.run_pass(Instant::now() + std::time::Duration::from_secs(2));
         let u1 = rt1.state.lock_or_recover().pool.lock_or_recover().usage(
             "alice",
-            "default",
+            "level-200",
             Instant::now(),
             3600.0,
         );
         let u2 = rt2.state.lock_or_recover().pool.lock_or_recover().usage(
             "alice",
-            "default",
+            "level-200",
             Instant::now(),
             3600.0,
         );
@@ -1815,5 +1879,265 @@ mod tests {
             assert_eq!(st.engine.slots[0].state, LeaseState::Free);
             assert_eq!(st.engine.slots[0].resident.as_deref(), Some("a"));
         }
+    }
+
+    // ---- the production path, end to end through the registry ----
+
+    const E: &str = "http://e";
+
+    fn lease_reg(slots: u32) -> SchedulerRegistry {
+        let r = reg();
+        r.sync_backend(E, Some(SchedulerMode::Lease), Some(slots));
+        r
+    }
+    fn ask(session: &str, class: Class, run_start: bool, tokens: u64) -> GrantReq<'_> {
+        GrantReq {
+            session,
+            tenant: session,
+            class,
+            run_start,
+            warm: false,
+            uncached_tokens: tokens,
+            max_queue_s: None,
+            run_id: "",
+            fairness_group: "",
+            no_kv_guard: false,
+            max_tokens: 0,
+        }
+    }
+    fn with_state<T>(r: &SchedulerRegistry, f: impl FnOnce(&mut SchedulerState) -> T) -> T {
+        f(&mut r.get(E).unwrap().state.lock_or_recover())
+    }
+    fn kv(r: &SchedulerRegistry, headroom: u64) {
+        let rt = r.get(E).unwrap();
+        let mut v = rt.view.lock_or_recover();
+        v.fallback = false;
+        v.capacity_tokens = 100_000;
+        v.kv_headroom_tokens = Some(headroom);
+    }
+    fn stall_of(r: &SchedulerRegistry, session: &str) -> Option<String> {
+        r.stalls(E)
+            .into_iter()
+            .find(|(s, _, _)| s == session)
+            .map(|(_, code, _)| code.to_string())
+    }
+
+    /// A1: a finished `low` run parks with no grace; the timer must not fire on
+    /// that old deadline without pause.
+    #[test]
+    fn an_expired_park_does_not_spin_the_timer() {
+        let r = lease_reg(1);
+        assert_eq!(r.grant(E, &ask("lo", Class::Low, true, 10)), Some(true));
+        r.note_turn_end_pred(E, "lo", false, 100, None, &[]);
+        with_state(&r, |st| assert_eq!(st.engine.slots[0].state, LeaseState::Parked));
+        assert_eq!(r.get(E).unwrap().wake_after(), Duration::from_secs(2));
+    }
+
+    /// A2: whatever ends a turn frees the prefill gate, not only a text token.
+    #[test]
+    fn turn_end_and_disconnect_free_the_gate() {
+        for disconnect in [false, true] {
+            let r = lease_reg(3);
+            assert_eq!(r.grant(E, &ask("a", Class::Normal, true, 50_000)), Some(true));
+            let b = ask("b", Class::Normal, true, 50_000);
+            assert_eq!(r.grant(E, &b), Some(false));
+            assert_eq!(stall_of(&r, "b").as_deref(), Some("prefill_gate"));
+            if disconnect {
+                r.note_disconnect(E, "a");
+            } else {
+                r.note_turn_end_pred(E, "a", false, 50_000, None, &[]);
+            }
+            assert_eq!(r.grant(E, &b), Some(true), "disconnect: {disconnect}");
+        }
+    }
+
+    /// `top` never waits behind somebody else's prefill.
+    #[test]
+    fn top_skips_a_busy_gate() {
+        let r = lease_reg(2);
+        assert_eq!(r.grant(E, &ask("a", Class::Normal, true, 50_000)), Some(true));
+        assert_eq!(r.grant(E, &ask("t", Class::Top, true, 50_000)), Some(true));
+    }
+
+    /// B9: a gate-blocked request keeps its slot; a smaller, lower-ranked one
+    /// cannot slip into it.
+    #[test]
+    fn a_gated_request_keeps_its_slot() {
+        let r = lease_reg(2);
+        assert_eq!(r.grant(E, &ask("a", Class::Normal, true, 50_000)), Some(true));
+        assert_eq!(r.grant(E, &ask("b", Class::High, true, 50_000)), Some(false));
+        assert_eq!(r.grant(E, &ask("small", Class::Normal, true, 10)), Some(false));
+        r.note_prefill_done(E, "a");
+        assert_eq!(r.grant(E, &ask("b", Class::High, true, 50_000)), Some(true));
+    }
+
+    /// A3 + A4: a steal queues nobody, and the lender gets its slot back when
+    /// its own request arrives.
+    #[test]
+    fn a_steal_leaves_no_ghost_and_the_lender_returns() {
+        let r = lease_reg(1);
+        assert_eq!(r.grant(E, &ask("lender", Class::Normal, true, 10)), Some(true));
+        r.note_turn_end_pred(E, "lender", true, 1_000, Some("3600"), &["build"]);
+        with_state(&r, |st| st.engine.slots[0].expected_wait_s = Some(3_000.0));
+        assert_eq!(r.grant(E, &ask("thief", Class::High, true, 10)), Some(true));
+        with_state(&r, |st| {
+            assert!(st.engine.queue.is_empty(), "no request stands behind the victim");
+            assert_eq!(st.engine.slots[0].borrowed_from.as_deref(), Some("lender"));
+        });
+        // The tool answered while the borrower is still generating: it waits.
+        let back = ask("lender", Class::Normal, false, 10);
+        assert_eq!(r.grant(E, &back), Some(false));
+        // The borrower's run ends; no park grace stands in the lender's way.
+        r.note_turn_end_pred(E, "thief", false, 1_000, None, &[]);
+        assert_eq!(r.grant(E, &back), Some(true));
+    }
+
+    /// A5 + B3 + B4: an evicted `low` run in a tool wait loses its slot at once,
+    /// faces admission when it resumes, and is immune to steals afterwards.
+    #[test]
+    fn an_evicted_run_resumes_through_admission() {
+        let r = lease_reg(2);
+        assert_eq!(r.grant(E, &ask("lo", Class::Low, true, 10)), Some(true));
+        r.note_turn_end_pred(E, "lo", true, 1_000, Some("600"), &["t"]);
+        assert_eq!(r.grant(E, &ask("n1", Class::Normal, true, 10)), Some(true));
+        assert_eq!(r.grant(E, &ask("n2", Class::Normal, true, 10)), Some(true));
+        with_state(&r, |st| assert!(st.engine.sessions["lo"].resume_pending));
+        // Both normal turns ACTIVE: a mid-run request of a run that kept its
+        // lease would pass, this one is refused by the load rule.
+        let back = ask("lo", Class::Low, false, 10);
+        assert_eq!(r.grant(E, &back), Some(false));
+        assert_eq!(stall_of(&r, "lo").as_deref(), Some("load_high"));
+        r.note_disconnect(E, "n1");
+        r.note_disconnect(E, "n2");
+        assert_eq!(r.grant(E, &back), Some(true));
+        with_state(&r, |st| {
+            let s = &st.engine.sessions["lo"];
+            assert!(!s.resume_pending);
+            assert!(s.immune_until.is_some_and(|u| u > Instant::now()));
+        });
+    }
+
+    /// A6: `X-No-Kv-Guard` waives the KV rule for its own request only, and a
+    /// refused run is judged by the same numbers on every later pass.
+    #[test]
+    fn kv_admission_is_per_request_and_stable() {
+        let r = lease_reg(4);
+        kv(&r, 5_000);
+        let refused = ask("a", Class::Low, true, 50_000);
+        assert_eq!(r.grant(E, &refused), Some(false));
+        assert_eq!(stall_of(&r, "a").as_deref(), Some("kv_headroom"));
+        // The timer pass asks again without any request in hand.
+        r.get(E).unwrap().run_pass(Instant::now());
+        assert_eq!(stall_of(&r, "a").as_deref(), Some("kv_headroom"));
+        let mut waived = ask("b", Class::Low, true, 100);
+        waived.max_tokens = 50_000;
+        waived.no_kv_guard = true;
+        assert_eq!(r.grant(E, &waived), Some(true));
+        assert_eq!(stall_of(&r, "a").as_deref(), Some("kv_headroom"), "still its own rule");
+    }
+
+    /// A7: past `top_run_bound_s` the dispatcher is told to answer the 429, and
+    /// a retry starts with a fresh clock.
+    #[test]
+    fn a_top_run_start_past_its_bound_gives_up() {
+        let r = lease_reg(1);
+        assert_eq!(r.grant(E, &ask("keeper", Class::Top, true, 10)), Some(true));
+        with_state(&r, |st| st.engine.settings.top_run_bound_s = 0);
+        assert_eq!(r.grant(E, &ask("t", Class::Top, true, 10)), Some(false));
+        assert!(r.give_up_ready(E, "t"));
+        r.note_skip(E, "t", "", Duration::from_secs(1), "no_slot");
+        with_state(&r, |st| {
+            assert!(st.engine.sessions["t"].run.is_none(), "the run never happened");
+            st.engine.settings.top_run_bound_s = 7200;
+        });
+        assert_eq!(r.grant(E, &ask("t", Class::Top, true, 10)), Some(false));
+        assert!(!r.give_up_ready(E, "t"));
+    }
+
+    /// A `low` run start that is refused, or whose client leaves the queue, did
+    /// not run: neither restarts the starvation clock, so a session that keeps
+    /// retrying does get its boost.
+    #[test]
+    fn refused_low_attempts_still_earn_the_boost() {
+        for disconnect in [false, true] {
+            let r = lease_reg(1);
+            with_state(&r, |st| st.engine.settings.low_boost_after_s = 3_600);
+            assert_eq!(r.grant(E, &ask("n", Class::Normal, true, 10)), Some(true));
+            let lo = ask("lo", Class::Low, true, 10);
+            let refuse = || {
+                assert_eq!(r.grant(E, &lo), Some(false));
+                if disconnect {
+                    r.note_disconnect(E, "lo");
+                } else {
+                    r.note_skip(E, "lo", "", Duration::from_secs(1), "load_high");
+                }
+            };
+            refuse();
+            let first = with_state(&r, |st| st.engine.sessions["lo"].last_run_start);
+            assert!(first.is_some(), "the first attempt starts the clock");
+            refuse();
+            with_state(&r, |st| {
+                let s = &st.engine.sessions["lo"];
+                assert_eq!(s.last_run_start, first, "a retry does not restart it");
+                assert!(s.last_turn_end.is_some(), "the session can still be pruned");
+                st.engine.settings.low_boost_after_s = 0;
+            });
+            assert_eq!(r.grant(E, &lo), Some(false));
+            with_state(&r, |st| assert!(st.engine.queue[0].boosted));
+        }
+    }
+
+    /// B2: the tool wait ends when the answer arrives, not when the turn that
+    /// answers it completes; one past the deadline is no sample.
+    #[test]
+    fn a_tool_wait_is_sampled_at_arrival() {
+        let r = lease_reg(1);
+        assert_eq!(r.grant(E, &ask("s", Class::Normal, true, 10)), Some(true));
+        r.note_turn_end_pred(E, "s", true, 1_000, Some("600"), &["t"]);
+        with_state(&r, |st| assert!(st.wait_pending.contains_key("s")));
+        assert_eq!(r.grant(E, &ask("s", Class::Normal, false, 10)), Some(true));
+        with_state(&r, |st| assert!(!st.wait_pending.contains_key("s")));
+    }
+
+    /// A new prompt in the middle of a tool wait opens a new run with its own
+    /// class; the old run's decision does not carry over.
+    #[test]
+    fn a_run_start_after_an_interrupted_wait_is_a_new_run() {
+        let r = lease_reg(1);
+        assert_eq!(r.grant(E, &ask("s", Class::Low, true, 10)), Some(true));
+        r.note_turn_end_pred(E, "s", true, 1_000, Some("600"), &["t"]);
+        assert_eq!(r.grant(E, &ask("s", Class::High, true, 10)), Some(true));
+        with_state(&r, |st| {
+            assert_eq!(st.engine.decision_level("s"), 300);
+            assert_eq!(st.engine.sessions["s"].fairness_group, "level-300");
+        });
+    }
+
+    /// B12: warm guesses that keep missing shrink what the model trusts.
+    #[test]
+    fn missed_warm_guesses_shrink_the_warm_window() {
+        use crate::scheduler::telemetry::CapacitySource;
+        let r = lease_reg(1);
+        let rt = r.get(E).unwrap();
+        *rt.warm_model.lock_or_recover() = Some(CacheModel::new(
+            KvMode::SharedPool,
+            EvictRule::HalogenKeepNewest,
+            70_000,
+            CapacitySource::PoolPositions,
+            &r.settings(),
+        ));
+        let sessions = ["a", "b", "c", "d", "e", "f"];
+        for s in sessions {
+            r.note_completion(E, s, 10_000, Some(0), None, 10, None, 0);
+        }
+        let warm = || rt.warm_model.lock_or_recover().as_ref().unwrap().warm_len();
+        assert_eq!(warm(), 6);
+        for _ in 0..10 {
+            for s in sessions {
+                with_state(&r, |st| st.waste.note_guess(s, true));
+                r.note_completion(E, s, 10_000, Some(0), None, 10, None, 0);
+            }
+        }
+        assert!(warm() < 6, "still trusting {} conversations", warm());
     }
 }

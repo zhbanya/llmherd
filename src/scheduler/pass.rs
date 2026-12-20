@@ -45,8 +45,13 @@ pub struct QueuedRequest {
     /// Uncached prompt tokens `P` of this request — the prefill gate's size
     /// input (`gate.rs`). 0 until the dispatcher measures it.
     pub uncached_tokens: u64,
-    /// The decision's `bypass_prefill_gate` grant (design D12): skips ONLY
-    /// the gate's top-blocking rule; one-at-a-time still applies.
+    /// KV positions this request newly reserves: context plus `max_tokens` for
+    /// a cold start, its own expected growth for a warm one. The KV headroom
+    /// rule judges each queued request by its OWN number.
+    pub reserve_tokens: u64,
+    /// `X-No-Kv-Guard` on this request: it alone skips the KV headroom rule.
+    pub no_kv_guard: bool,
+    /// The decision's `bypass_prefill_gate` grant: never waits at the gate.
     pub bypass_prefill_gate: bool,
     /// The `low` starvation boost (slice 6): a boosted run is no longer
     /// "unboosted" for the gate's low/background bound.
@@ -100,21 +105,21 @@ impl StallReason {
     /// Human label for the stall badge.
     pub fn label(self) -> &'static str {
         match self {
-            StallReason::EngineUnavailable => "engine unavailable",
-            StallReason::TopThrottle => "engine reserved for top",
-            StallReason::LoadHigh => "engine load too high",
-            StallReason::HigherActive => "normal-or-higher work active",
-            StallReason::ColdPrefillTooLong => "cold prefill would stall too long",
-            StallReason::KvHeadroom => "no KV headroom",
-            StallReason::NoSlot => "no slot free",
-            StallReason::SlotHeldForReturn => "slot held for its return",
-            StallReason::SlotParked => "slot parked for its holder",
-            StallReason::EvictionBudget => "eviction budget spent",
-            StallReason::VictimImmune => "victim is eviction-immune",
-            StallReason::WaitingTurnEnd => "waiting for a turn end",
-            StallReason::PrefillGateTop => "prefill waits behind a top turn",
-            StallReason::PrefillGate => "prefill gate busy",
-            StallReason::QueuedBehind => "queued behind higher work",
+            StallReason::EngineUnavailable => "Engine offline",
+            StallReason::TopThrottle => "Paused for top priority",
+            StallReason::LoadHigh => "Engine busy",
+            StallReason::HigherActive => "Normal work running",
+            StallReason::ColdPrefillTooLong => "Prefill too long for now",
+            StallReason::KvHeadroom => "Not enough cache room",
+            StallReason::NoSlot => "All slots busy",
+            StallReason::SlotHeldForReturn => "Slot held for a tool call",
+            StallReason::SlotParked => "Slot kept for a follow-up",
+            StallReason::EvictionBudget => "Eviction limit reached",
+            StallReason::VictimImmune => "Recently restored session",
+            StallReason::WaitingTurnEnd => "Waiting for a turn to finish",
+            StallReason::PrefillGateTop => "Prefill held for top priority",
+            StallReason::PrefillGate => "Waiting for another prefill",
+            StallReason::QueuedBehind => "Waiting in line",
         }
     }
 }
@@ -157,7 +162,11 @@ pub trait PassHooks {
     fn top_handling(&mut self, _engine: &mut Engine, _now: Instant) {}
 
     /// Mark evictions for contending requests — `admit.rs`, slice 6.
-    fn mark_evictions(&self, _engine: &mut Engine, _now: Instant) {}
+    fn mark_evictions(&mut self, _engine: &mut Engine, _now: Instant) {}
+
+    /// Drop gate state whose holder no longer has a turn in flight —
+    /// [`crate::scheduler::gate::PrefillGate::reconcile`].
+    fn reconcile_gate(&mut self, _engine: &Engine) {}
 
     /// Top throttling — [`crate::scheduler::top`]: must this request's next turn
     /// wait while `top` work is on the engine? `true` = it waits.
@@ -165,10 +174,8 @@ pub trait PassHooks {
         false
     }
 
-    /// Queue starvation (slice 6): a yielding run start that has waited past
-    /// `boost_after_s` without a slot is treated one level higher for
-    /// admission, and is no longer "unboosted" for the gate's low/background
-    /// bound. The label, the request log and the steal mask stay as decided.
+    /// `low`/`background` admission, asked when a run starts and when an
+    /// evicted run resumes — `admit.rs`. A boosted `low` counts as `normal`.
     fn admit_run_start(
         &self,
         _engine: &Engine,
@@ -215,8 +222,7 @@ pub trait PassSink {
     }
 }
 
-/// Decayed lease-seconds of one (tenant, fairness_group): the fairness stub
-/// until `policy.rs` (slice 3) wires it end to end. Half-life decay means a
+/// Decayed lease-seconds of one (tenant, fairness_group). Half-life decay means a
 /// tenant that has been busy lately pays for it, and an idle tenant is back at
 /// zero after a few half-lives.
 #[derive(Clone, Debug)]
@@ -252,8 +258,10 @@ impl LeaseUsage {
 #[derive(Clone, Debug, Default)]
 pub struct FairnessLedger {
     entries: HashMap<(String, String), LeaseUsage>,
-    weights: HashMap<String, f64>,
-    clock: Option<Instant>,
+    /// When each engine (by url) last charged. One clock per engine: the
+    /// engines of a pool pass at different times, and each charges the seconds
+    /// its OWN leases were busy since its own last pass.
+    clocks: HashMap<String, Instant>,
 }
 
 impl FairnessLedger {
@@ -267,26 +275,22 @@ impl FairnessLedger {
         &self.entries
     }
 
-    /// Set a fairness group's weight (default 1.0; `policy.rs` sets real
-    /// weights in slice 3).
-    pub fn set_weight(&mut self, group: &str, weight: f64) {
-        self.weights.insert(group.to_string(), weight);
-    }
-
-    /// The group's fairness weight, never below a hair of zero.
-    pub fn weight(&self, group: &str) -> f64 {
-        self.weights.get(group).copied().unwrap_or(1.0).max(1e-9)
-    }
-
-    /// Charge `dt` since the last call to every busy (tenant, group): the
-    /// ACTIVE + HELD holders. The dispatcher calls this whenever lease state
-    /// moves; half_life_s is `fair_half_life_s`.
-    pub fn charge_busy(&mut self, busy: &[(String, String)], now: Instant, half_life_s: f64) {
-        let dt = self
-            .clock
+    /// Charge the seconds since `engine`'s last charge to every busy (tenant,
+    /// group) on it: the ACTIVE + HELD holders. half_life_s is
+    /// `fair_half_life_s`.
+    pub fn charge_busy(
+        &mut self,
+        engine: &str,
+        busy: &[(String, String)],
+        now: Instant,
+        half_life_s: f64,
+    ) {
+        let last = self.clocks.get(engine).copied();
+        let dt = last
             .map(|c| now.saturating_duration_since(c).as_secs_f64())
             .unwrap_or(0.0);
-        self.clock = Some(self.clock.map_or(now, |c| c.max(now)));
+        self.clocks
+            .insert(engine.to_string(), last.map_or(now, |c| c.max(now)));
         if dt <= 0.0 {
             return;
         }
@@ -309,12 +313,6 @@ impl FairnessLedger {
         e.decay_to(now, half_life_s);
         e.seconds
     }
-
-    /// Weighted usage: `tenant_usage / fairness_weight` — the rank key's term.
-    pub fn share(&mut self, tenant: &str, group: &str, now: Instant, half_life_s: f64) -> f64 {
-        let usage = self.usage(tenant, group, now, half_life_s);
-        usage / self.weight(group)
-    }
 }
 
 /// The queue ranking key: higher `level` first, lender reclaims first in
@@ -327,24 +325,17 @@ pub fn rank_key(
     req: &QueuedRequest,
     now: Instant,
 ) -> (i32, bool, bool, bool, u64, Instant) {
-    let class = engine
-        .sessions
-        .get(&req.session)
-        .map(|s| s.class)
-        .unwrap_or(Class::Normal);
-    // The level term is the run's stored decision (task 2.5) — a decision
-    // above the class table ranks above it, one below ranks under it. A
-    // starved `low` boosted at run start ranks one class higher (the level
-    // table's "boosted low 200"); the ledger still charges the unboosted
-    // group (spec "Fairness among lease-mode tenants").
-    let level = engine.decision_level(&req.session)
-        + if req.boosted && class == Class::Low {
-            crate::scheduler::policy::LEVEL_STEP
-        } else {
-            0
-        };
+    // The level term is the run's stored decision — a decision above the class
+    // table ranks above it, one below ranks under it — plus the starvation
+    // boost while it lasts (the level table's "boosted low 200"). The ledger
+    // still charges the unboosted group (spec "Fairness among lease-mode
+    // tenants"), and the decision's weight is the tenant's share inside it.
+    let level = engine.decision_level(&req.session);
+    let weight = policy::decision_of(engine, &req.session)
+        .map_or(1.0, |d| d.fairness_weight)
+        .max(1e-9);
     let half = engine.settings.fair_half_life_s as f64;
-    let usage = (ledger.share(&req.tenant, &req.fairness_group, now, half) * 1_000_000.0)
+    let usage = (ledger.usage(&req.tenant, &req.fairness_group, now, half) / weight * 1_000_000.0)
         .clamp(0.0, u64::MAX as f64) as u64;
     (
         -level,
@@ -405,6 +396,14 @@ pub fn schedule(
     //    throttle the engine forever).
     lease::expire_leases(engine, now);
     lease::expire_stale_runs(engine, now);
+    // Pass-local state is re-decided from scratch: the slots gate-blocked
+    // requests hold, the reclaim marks of waiting lenders, and a gate whose
+    // holder lost its turn.
+    for s in engine.slots.iter_mut() {
+        s.gate_held_for = None;
+    }
+    lease::mark_reclaims(engine);
+    hooks.reconcile_gate(engine);
     // 3. Top handling (`top.rs`): take slots for `top`, or hold the engine.
     hooks.top_handling(engine, now);
     // 4. Mark evictions for contending requests (admit.rs, slice 6).
@@ -438,6 +437,7 @@ pub fn schedule(
     //    their own slot without queueing.
     let mut rest: Vec<QueuedRequest> = Vec::with_capacity(queue.len());
     let mut holders: Vec<QueuedRequest> = Vec::new();
+    let mut requeue: VecDeque<QueuedRequest> = VecDeque::new();
     for req in queue.drain(..) {
         let held_or_parked = lease::parked_holder(engine, &req.session)
             .or_else(|| lease::held_holder(engine, &req.session));
@@ -452,9 +452,8 @@ pub fn schedule(
             .or_else(|| lease::held_holder(engine, &req.session))
             .expect("holder slot chosen above");
         match grant(engine, hooks, &mut req, slot, now, sink, &mut out) {
-            Grant::Stalled => {
-                rest.push(req);
-            }
+            // It owns its slot: it waits there, it does not look for another.
+            Grant::Stalled => requeue.push_back(req),
             Grant::Done => {}
         }
     }
@@ -487,8 +486,6 @@ pub fn schedule(
             .then(a.5.cmp(&b.5))
     });
 
-    let mut requeue: VecDeque<QueuedRequest> = VecDeque::new();
-    let mut victims: Vec<QueuedRequest> = Vec::new();
     let mut dispatched_now = false;
     for (_a, _b, _c, _d, _e, _f, mut req) in keyed.drain(..) {
         let class = engine
@@ -509,7 +506,7 @@ pub fn schedule(
             requeue.push_back(req);
             continue;
         }
-        if req.run_start && class.is_yielding() {
+        if needs_admission(engine, &req, class) {
             apply_starvation_boost(engine, &mut req, class, now);
             if let Admit::Deny(code, nums) = hooks.admit_run_start(engine, &req, class) {
                 let nums = if nums.is_empty() {
@@ -522,7 +519,15 @@ pub fn schedule(
                 continue;
             }
         }
-        match lease::find_slot(engine, &req.session, now, &stall_fn) {
+        // A lender with no slot to take reclaims the one it lent when the
+        // borrower sits at a turn boundary (a tool wait is one); an ACTIVE
+        // borrower carries the reclaim mark to its turn end instead.
+        let found = lease::find_slot(engine, &req.session, now, &stall_fn).or_else(|block| {
+            lease::borrowed_slot(engine, &req.session)
+                .filter(|idx| req.reclaim && engine.slots[*idx].state == LeaseState::Held)
+                .ok_or(block)
+        });
+        match found {
             Err(block) => {
                 let reason = if block.kind == FindingBlock::NoSlot && dispatched_now {
                     StallReason::QueuedBehind
@@ -540,19 +545,10 @@ pub fn schedule(
                 requeue.push_back(req);
             }
             Ok(slot) => {
-                let was_held_by_other = engine.slots[slot].state == LeaseState::Held
-                    && engine.slots[slot].session.as_deref() != Some(&req.session);
                 match grant(engine, hooks, &mut req, slot, now, sink, &mut out) {
                     Grant::Stalled => requeue.push_back(req),
                     Grant::Done => {
                         dispatched_now = true;
-                        if was_held_by_other {
-                            // Stolen lease: the dislodged lender waits mid-run
-                            // for its turn back; it re-enters the queue now.
-                            if let Some(victim) = engine.slots[slot].borrowed_from.clone() {
-                                victims.push(displaced_request(engine, &victim, now));
-                            }
-                        }
                     }
                 }
             }
@@ -560,7 +556,6 @@ pub fn schedule(
     }
 
     engine.queue = requeue;
-    engine.queue.extend(victims);
     // 7. Give-up answers (harness.rs, slice 8 for the queue hold): 429 +
     //    Retry-After and give-up error events. A `top` run answers 429 when its
     //    own run-duration bound elapsed (`top::run_bound_expired`). A boosted
@@ -631,7 +626,20 @@ fn charge_lease_seconds(engine: &Engine, ledger: &mut FairnessLedger, now: Insta
         .filter_map(|id| engine.sessions.get(id))
         .map(|sess| (sess.tenant.clone(), sess.fairness_group.clone()))
         .collect();
-    ledger.charge_busy(&busy, now, half);
+    ledger.charge_busy(&engine.url, &busy, now, half);
+}
+
+/// Whether this request faces `low`/`background` admission: a run start, or the
+/// resumption of a run that lost its lease to an eviction (spec "Low and
+/// background admission": runs start OR RESUME only while admission holds).
+/// The other turns of a running run never do.
+fn needs_admission(engine: &Engine, req: &QueuedRequest, class: Class) -> bool {
+    class.is_yielding()
+        && (req.run_start
+            || engine
+                .sessions
+                .get(&req.session)
+                .is_some_and(|s| s.resume_pending))
 }
 
 enum Grant {
@@ -643,11 +651,10 @@ enum Grant {
 /// treated one level higher when the session's LAST RUN started more than
 /// `low_boost_after_s` ago and a run start is queued — time spent in the
 /// queue never boosts. It sets [`QueuedRequest::boosted`] (which admission
-/// reads — class +1 for the decision only — and the prefill gate reads, no
-/// longer "unboosted") and stores the boost on the run, so the run's later
-/// turns inherit it. The clock resets when the boosted run ends
-/// (`Session::last_run_start`). The session's class, label and steal mask do
-/// not change. `background` is never boosted (spec "Low boost when starved")
+/// and the prefill gate read) and stores the boost on the run, so the whole run
+/// ranks, steals and is protected as `normal` (`Session::effective_class`). The
+/// clock resets when the boosted run ends (`Session::last_run_start`). The
+/// session's class and label do not change. `background` is never boosted (spec "Low boost when starved")
 /// — it keeps its `X-Max-Queue-Seconds` give-up instead of waiting forever.
 pub fn apply_starvation_boost(engine: &mut Engine, req: &mut QueuedRequest, class: Class, now: Instant) {
     if req.boosted || !req.run_start || class != Class::Low {
@@ -688,7 +695,7 @@ fn grant(
         stall(sink, out, &req.session, StallReason::TopThrottle, vec![("class", class.label().to_string())]);
         return Grant::Stalled;
     }
-    if req.run_start && class.is_yielding() {
+    if needs_admission(engine, req, class) {
         apply_starvation_boost(engine, req, class, now);
         if let Admit::Deny(code, nums) = hooks.admit_run_start(engine, req, class) {
             let nums = if nums.is_empty() {
@@ -707,11 +714,18 @@ fn grant(
             nums
         };
         stall(sink, out, &req.session, code, nums);
+        // The gate delays the prefill, not the assignment: nobody else gets
+        // this slot for the rest of the pass.
+        engine.slots[slot].gate_held_for = Some(req.session.clone());
         return Grant::Stalled;
     }
-    if engine.slots[slot].state == LeaseState::Held
-        && engine.slots[slot].session.as_deref() != Some(req.session.as_str())
-    {
+    let others_hold = engine.slots[slot].state == LeaseState::Held
+        && engine.slots[slot].session.as_deref() != Some(req.session.as_str());
+    if others_hold && engine.slots[slot].borrowed_from.as_deref() == Some(req.session.as_str()) {
+        // The lender takes its own slot back: no steal test, no budget.
+        lease::release_borrower(engine, slot, now);
+        lease::dispatch_turn(engine, slot, &req.session, now);
+    } else if others_hold {
         let stall_rate = hooks.prefill_rate().max(1.0);
         let stall_fn = move |tokens: f64| tokens / stall_rate;
         // The queue path reached here through finding, which already ran the
@@ -734,32 +748,17 @@ fn grant(
     } else {
         lease::dispatch_turn(engine, slot, &req.session, now);
     }
+    if engine
+        .sessions
+        .get(&req.session)
+        .is_some_and(|s| s.resume_pending)
+    {
+        lease::note_readmitted(engine, &req.session, now);
+    }
     out.stalls.retain(|(s, _)| s != &req.session);
     sink.dispatch(&req.session, slot);
     out.dispatched.push((req.session.clone(), slot));
     Grant::Done
-}
-
-/// The request of a session whose lease was taken under it (steal victim):
-/// mid-run, cold (the new holder's prefill overwrites its KV).
-pub fn displaced_request(engine: &Engine, session: &str, now: Instant) -> QueuedRequest {
-    let sess = engine.sessions.get(session);
-    QueuedRequest {
-        session: session.to_string(),
-        tenant: sess.map(|s| s.tenant.clone()).unwrap_or_default(),
-        fairness_group: sess
-            .map(|s| s.fairness_group.clone())
-            .unwrap_or_else(|| "default".to_string()),
-        arrived_at: now,
-        mid_run: true,
-        run_start: false,
-        warm: false,
-        max_queue_s: None,
-        reclaim: false,
-        uncached_tokens: 0,
-        bypass_prefill_gate: false,
-        boosted: false,
-    }
 }
 
 /// The admission numbers a load reason carries: B, the two averages at the
@@ -828,6 +827,8 @@ mod tests {
             max_queue_s: None,
             reclaim: false,
             uncached_tokens: 0,
+            reserve_tokens: 0,
+            no_kv_guard: false,
             bypass_prefill_gate: false,
             boosted: false,
         }
@@ -880,7 +881,7 @@ mod tests {
         fn top_handling(&mut self, _e: &mut Engine, _n: Instant) {
             self.log.borrow_mut().push("top");
         }
-        fn mark_evictions(&self, _e: &mut Engine, _n: Instant) {
+        fn mark_evictions(&mut self, _e: &mut Engine, _n: Instant) {
             self.log.borrow_mut().push("mark");
         }
     }
@@ -1017,8 +1018,8 @@ mod tests {
         add(&mut engine, "busy", Class::Normal);
         let mut sink = VecSink::default();
         let mut ledger = FairnessLedger::new();
-        ledger.charge_busy(&[("busy".to_string(), "default".to_string())], t, 1800.0);
-        ledger.charge_busy(&[("busy".to_string(), "default".to_string())], at(t, 600), 1800.0);
+        ledger.charge_busy("http://e", &[("busy".to_string(), "default".to_string())], t, 1800.0);
+        ledger.charge_busy("http://e", &[("busy".to_string(), "default".to_string())], at(t, 600), 1800.0);
         let mut warm = req("busy", at(t, 5));
         warm.warm = true;
         engine.queue.push_back(req("cold", t)); // cold, idle tenant, first in
@@ -1032,8 +1033,8 @@ mod tests {
         add(&mut engine, "x", Class::Normal);
         add(&mut engine, "y", Class::Normal);
         let mut ledger = FairnessLedger::new();
-        ledger.charge_busy(&[("x".to_string(), "default".to_string())], t, 1800.0);
-        ledger.charge_busy(&[("x".to_string(), "default".to_string())], at(t, 500), 1800.0);
+        ledger.charge_busy("http://e", &[("x".to_string(), "default".to_string())], t, 1800.0);
+        ledger.charge_busy("http://e", &[("x".to_string(), "default".to_string())], at(t, 500), 1800.0);
         engine.queue.push_back(req("x", t));
         engine.queue.push_back(req("y", at(t, 1)));
         let mut sink = VecSink::default();
@@ -1050,11 +1051,25 @@ mod tests {
         engine.queue.push_back(x);
         engine.queue.push_back(z);
         let mut ledger = FairnessLedger::new();
-        ledger.charge_busy(&[("x".to_string(), "slow".to_string())], t, 1800.0);
-        ledger.charge_busy(&[("x".to_string(), "slow".to_string())], at(t, 600), 1800.0);
-        ledger.charge_busy(&[("z".to_string(), "slow".to_string())], t, 1800.0);
-        ledger.charge_busy(&[("z".to_string(), "slow".to_string())], at(t, 1000), 1800.0);
-        ledger.set_weight("slow", 4.0);
+        ledger.charge_busy("http://e", &[("x".to_string(), "slow".to_string())], t, 1800.0);
+        ledger.charge_busy("http://e", &[("x".to_string(), "slow".to_string())], at(t, 600), 1800.0);
+        // Its own engine, its own clock.
+        ledger.charge_busy("http://f", &[("z".to_string(), "slow".to_string())], t, 1800.0);
+        ledger.charge_busy("http://f", &[("z".to_string(), "slow".to_string())], at(t, 1000), 1800.0);
+        assert!(ledger.usage("z", "slow", at(t, 1000), 1800.0) > 999.0, "engine f kept its time");
+        // z used 1000 s against x's 600 s, but its run weighs 4.
+        let decision = |weight: f64| {
+            use crate::scheduler::policy::{DefaultPolicy, PolicyContext, PriorityPolicy};
+            let mut d = DefaultPolicy::new(&crate::scheduler::config::SchedulerSettings::default())
+                .decide(&PolicyContext::for_class(Class::Normal));
+            d.fairness_weight = weight;
+            d
+        };
+        for (id, weight) in [("x", 1.0), ("z", 4.0)] {
+            let s = engine.sessions.get_mut(id).unwrap();
+            s.note_request(t, 0.0, false);
+            s.run.as_mut().unwrap().decision = Some(decision(weight));
+        }
         let mut sink = VecSink::default();
         schedule(&mut engine, &mut ledger, &mut AllowAll, at(t, 1000), &mut sink);
         assert_eq!(
@@ -1084,16 +1099,12 @@ mod tests {
         run(&mut engine, &mut AllowAll, t, &mut sink);
         assert_eq!(sink.dispatched, vec![("lender".to_string(), 1)], "reclaim leads its class");
 
-        // Decay math: half-life decay halves the charge and the weight divides
-        // the share.
+        // Decay math: half-life decay halves the charge.
         let mut ledger = FairnessLedger::new();
-        ledger.charge_busy(&[("t".to_string(), "g".to_string())], t, 1800.0);
-        ledger.charge_busy(&[("t".to_string(), "g".to_string())], at(t, 600), 1800.0);
+        ledger.charge_busy("http://e", &[("t".to_string(), "g".to_string())], t, 1800.0);
+        ledger.charge_busy("http://e", &[("t".to_string(), "g".to_string())], at(t, 600), 1800.0);
         assert!((ledger.usage("t", "g", at(t, 600), 1800.0) - 600.0).abs() < 0.01);
         assert!((ledger.usage("t", "g", at(t, 2400), 1800.0) - 300.0).abs() < 0.01);
-        ledger.set_weight("g", 2.0);
-        assert!((ledger.share("t", "g", at(t, 2400), 1800.0) - 150.0).abs() < 0.01);
-        assert_eq!(ledger.weight("unset"), 1.0);
 
         // "New prompt after run end is a run start": s1 (PARKED lease, IDLE
         // session) sends a new prompt — it faces admission and yields its

@@ -1235,6 +1235,38 @@ pub fn estimate_stream_tokens(chunk: &[u8]) -> u64 {
     n
 }
 
+/// Whether a streamed chunk carries generated output of ANY kind: text, a
+/// thinking delta, or a tool call. The prefill is over when the first one
+/// arrives; the role-only opening chunk some engines send at once is not output.
+pub fn is_generated_output(chunk: &[u8]) -> bool {
+    if estimate_stream_tokens(chunk) > 0 {
+        return true;
+    }
+    // `"key": <value>` where the value opens with `open` and is not empty.
+    let has = |key: &[u8], open: u8, close: u8| {
+        let mut from = 0;
+        while let Some(pos) = chunk[from..].windows(key.len()).position(|w| w == key) {
+            from += pos + key.len();
+            let mut rest = chunk[from..]
+                .iter()
+                .copied()
+                .filter(|b| !b.is_ascii_whitespace());
+            if rest.next() == Some(b':')
+                && rest.next() == Some(open)
+                && rest.next().is_some_and(|b| b != close)
+            {
+                return true;
+            }
+        }
+        false
+    };
+    has(b"\"tool_calls\"", b'[', b']')
+        || has(b"\"thinking\"", b'"', b'"')
+        || has(b"\"reasoning\"", b'"', b'"')
+        || has(b"\"partial_json\"", b'"', b'"')
+        || chunk.windows(10).any(|w| w == b"\"tool_use\"")
+}
+
 /// Keep the last [`USAGE_TAIL_BYTES`] of a streamed body. Trims in batches so
 /// a stream of small chunks does not shift the buffer on every chunk.
 pub fn push_tail(tail: &mut Vec<u8>, chunk: &[u8]) {
@@ -1248,6 +1280,26 @@ pub fn push_tail(tail: &mut Vec<u8>, chunk: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_output_is_text_thinking_or_a_tool_call() {
+        for out in [
+            r#"data: {"choices":[{"delta":{"content":"hi"}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}"#,
+            r#"{"message":{"role":"assistant","content":"","tool_calls":[{"function":{}}]}}"#,
+            r#"{"message":{"content":"","thinking":"hm"}}"#,
+            r#"data: {"type":"content_block_start","content_block":{"type":"tool_use"}}"#,
+        ] {
+            assert!(is_generated_output(out.as_bytes()), "{out}");
+        }
+        for not in [
+            r#"data: {"choices":[{"delta":{"role":"assistant","content":""}}]}"#,
+            r#"{"message":{"content":"","thinking":"","tool_calls":[]}}"#,
+            r#"data: {"type":"message_start","message":{"content":[]}}"#,
+        ] {
+            assert!(!is_generated_output(not.as_bytes()), "{not}");
+        }
+    }
 
     #[test]
     fn parse_finish_reads_the_end_of_a_turn() {

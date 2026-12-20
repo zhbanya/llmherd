@@ -172,14 +172,14 @@ Related: [scheduling and routing](scheduling.md), [model filtering](web-ui.md#mo
 
 Each backend entry may set `scheduler: auto | lease | fair` (default `auto`). `auto` runs the **lease** scheduler — the slot scheduler that leases an engine slot to a conversation across tool waits — once the backend's slot probe reports slots (llama.cpp `/props total_slots`, halogen `/health slots`), and today's **fair** scheduler otherwise. `lease` and `fair` pin the mode regardless of probes, so a mixed fleet needs no config: plain Ollama backends stay fair, slot-reporting engines switch to lease, and any single backend can opt out with `scheduler: fair`.
 
-The scheduler's tunables live in `settings.scheduler`. Every key is optional and defaults as shown; an invalid value fails config parsing (the proxy refuses to start and names the key). `settings.scheduler.policy` names the priority policy that decides each run's level and capabilities at its run start; `default` (the spec's class tables) is the only policy that ships, so any other name fails parsing too. The two `top` keys bound how long a `top` run waits: while it has no slot the engine holds lower work for `throttle_top_for_ms` at a time, and once a run has waited `top_run_bound_s` the proxy answers it `429` instead of holding it longer.
+The scheduler's tunables live in `settings.scheduler`. Every key is optional and defaults as shown; an invalid value fails config parsing (the proxy refuses to start and names the key). `settings.scheduler.policy` names the priority policy that decides each run's level and capabilities at its run start; `default` (the spec's class tables) is the only policy that ships, so any other name fails parsing too. The two `top` keys bound how long a `top` run waits: while it has no slot the engine holds lower work for `throttle_top_for_ms` at a time, and once a run start has waited `top_run_bound_s` without getting one the proxy answers it `429` instead of holding it longer.
 
 ```yaml
 settings:
   scheduler:
     k_same: 5                    # steal factor for an equal-class victim (default 5)
     k_high: 2                    # steal factor when a high run borrows a normal lease (default 2)
-    min_steal_s: 30              # floor of the predicted return a steal must also clear (default 30)
+    min_steal_s: 30              # seconds a steal must gain on top of k × the re-prefill stall (default 30)
     network_grace_s: 15          # grace added on top of a tool-wait deadline (default 15)
     default_tool_timeout_s: 600  # tool-wait bound with no header or profile (default 600)
     retry_place_grace_s: 30      # a retried request keeps its queue place this long (default 30)
@@ -189,7 +189,7 @@ settings:
       normal: 60
       high: 300
     top_park_s: 900              # top's reservation after its run (default 900)
-    evict_immunity_s: 600        # a session evicted just now is not evicted again this long (default 600)
+    evict_immunity_s: 600        # a session restored after an eviction cannot be stolen from this long (default 600)
     max_evictions_per_10min: 3   # per-engine eviction budget (default 3)
     default_short_s: 5           # assumed short-turn length without history (default 5)
     long_threshold_s: 120        # a past tool wait this long marks the session long-tool-prone (default 120)

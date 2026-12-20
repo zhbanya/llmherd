@@ -33,7 +33,9 @@ occupancy a *lease* with a lifecycle instead of holding it blindly:
 | `PARKED` | the run ended; the slot stays reserved for a short grace (`park_grace_s`, per class) | a later request from the session re-leases it without queueing |
 
 Nothing is ever interrupted mid-generation. Evictions, steals and preemptions are marked and
-applied at the next turn boundary. A tool timeout is what makes a dead harness never pin a
+applied at the next turn boundary — a tool wait is one, so a waiting session is evicted at
+once. A session whose slot was stolen gets a slot back when its own request returns: a free
+one, or the borrowed one at the borrower's next boundary. A tool timeout is what makes a dead harness never pin a
 slot forever: the hard deadline always exists.
 
 **Priority classes** (`X-Session-Priority`, five, not four): `top`, `high`, `normal`, `low`,
@@ -42,12 +44,12 @@ and never queues or stalls; `high` keeps its place through a big prefill and byp
 admission; `background` fills only free capacity and never evicts or steals. Each running
 request keeps the *decision* it started with: re-pinning mid-run takes effect next run.
 
-**Admission** gates only low/background *run starts*: a KV headroom margin (room measured
+**Admission** gates low/background *run starts*, and the return of a run that was evicted: a KV headroom margin (room measured
 from `/cache`: pool positions minus used), a load rule on the time-averaged busy count
 (`low`: B ≤ H, short and long load < S/2; `background`: no `normal`-or-higher turn ACTIVE,
 B ≤ H, both load averages < S/4; `H = floor(S/2)`), and a cap on cold prefills that are too
 long to start now. Starved long (`low_boost_after_s` since the session's last run start), a
-low run is treated one level up until it starts; `background` is never boosted. The fixed
+low run is treated as `normal` until that run ends; `background` is never boosted. The fixed
 check order gives every waiting request exactly one
 **stall reason**, shown as a badge with numbers in Activity ("Normal work running — busy 4
 of 4"), and in `X-Queue-Stall` when the harness answers `429`.
@@ -55,14 +57,17 @@ of 4"), and in `X-Queue-Stall` when the harness answers `429`.
 **The prefill gate** lets one big cold prefill per engine at a time, in queue rank order;
 small prefills (`prefill_small_tokens`) skip it; a `top` turn blocks lower prefills, and
 during a qualifying `top` tool wait a lower prefill may start only if it clearly fits before
-the top returns. Requests gated this way keep their found slot assignment.
+the top returns. `top` itself never waits at the gate. Requests gated this way keep
+their found slot. The gate frees at the first output of any kind, at the turn's end or on a
+disconnect.
 
 **Prediction** is what makes holding a slot cheap: the proxy learns each (session, tool) wait
 median, falls back to a global per-tool median, respects `X-Tool-Timeout` bounds, and lets a
 long-running tool's estimate grow with the elapsed wait (Lindy). Steal decisions compare the
 stealer's re-prefill stall against the holder's expected return.
 
-**Fairness** charges lease-seconds (ACTIVE + HELD) per tenant per engine pool with a
+**Fairness** charges lease-seconds (ACTIVE + HELD) per tenant and priority level (or
+`X-Fairness-Group`) per engine pool with a
 half-life decay (`fair_half_life_s`), so holding slots all day costs a tenant's share of the
 board, not just dispatches. It orders the queue only — it never preempts, steals or evicts.
 
@@ -84,8 +89,7 @@ place. `X-Max-Queue-Seconds` bounds a wait for low/background run starts.
 
 **Glossary.** *lease* — one conversation's claim on one slot; *run* — one agent task from
 first prompt to final answer, turns between tool calls included; *run start* — a request
-that begins a run (a new session, or a prompt after the run ended), the only event admission
-judges; *warm* — its context is still in the engine's KV cache; *stall reason* — the one
+that begins a run (a new session, or a prompt after the run ended), where admission judges; *warm* — its context is still in the engine's KV cache; *stall reason* — the one
 machine-readable answer for why a request waits; *T_stall* — seconds a re-prefill would cost
 (`tokens ÷ prefill rate`); *T_rem* — predicted seconds until a held slot returns.
 Full contracts: `openspec/specs/slot-leases`, `queue-scheduling`, `engine-telemetry`,

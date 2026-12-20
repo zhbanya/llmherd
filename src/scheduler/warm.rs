@@ -283,13 +283,13 @@ impl WarmCalibration {
         }
     }
 
-    /// Record the measured `min(W_pool, W_entries)`; capacity follows it down
-    /// but never up past it.
+    /// Record the measured `min(W_pool, W_entries)`. Capacity never exceeds it
+    /// and follows it both ways, keeping the distance the misses put between
+    /// them: a ceiling that dips and recovers does not undo a shrink.
     pub fn set_measured_max(&mut self, measured_max: usize) {
+        let below = self.measured_max.saturating_sub(self.assumed);
         self.measured_max = measured_max.max(1);
-        if self.assumed > self.measured_max {
-            self.assumed = self.measured_max;
-        }
+        self.assumed = self.measured_max.saturating_sub(below).max(1);
     }
 
     /// The capacity the warm estimate should use.
@@ -314,8 +314,13 @@ impl WarmCalibration {
     /// assumed capacity one conversation at a time toward the target accuracy.
     ///
     /// `guessed_warm` is what the scheduler believed; `actual_hit` is whether
-    /// the engine really served the prompt from cache.
+    /// the engine really served the prompt from cache. Only a WARM guess that
+    /// missed says the capacity is too large; a cold guess that hit says the
+    /// opposite, so it never counts toward a shrink.
     pub fn score(&mut self, guessed_warm: bool, actual_hit: bool) {
+        if !guessed_warm && actual_hit {
+            return;
+        }
         let correct = guessed_warm == actual_hit;
         if guessed_warm {
             self.warm_guesses += 1;
@@ -556,6 +561,11 @@ mod tests {
         // A measured ceiling that drops pulls the assumption down with it.
         cal.set_measured_max(2);
         assert_eq!(cal.capacity(), 2);
+        // A shrink survives a ceiling that moves.
+        let mut shrunk = WarmCalibration::new(&s, 5, 6);
+        shrunk.set_measured_max(5);
+        shrunk.set_measured_max(6);
+        assert_eq!(shrunk.capacity(), 5);
         assert!(cal.accuracy().is_some_and(|a| a > 0.0));
 
     }

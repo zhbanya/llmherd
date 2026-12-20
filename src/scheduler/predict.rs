@@ -178,10 +178,10 @@ impl ToolWaitHistory {
         median(&shares).unwrap_or(DEFAULT_LONG_RATIO)
     }
 
-    /// The base estimate for this tool batch at the given timeout. Long-prone
-    /// rule first (its timeout must reach `long_threshold_s`), then the
-    /// per-(session, tool) median (≥3 samples), then the per-tool global
-    /// median, then `default_short_s`. With several tools in the batch each
+    /// The base estimate for this tool batch at the given timeout: the
+    /// per-(session, tool) median (≥3 samples), else the per-tool global
+    /// median, else `default_short_s`; a long-prone session whose timeout
+    /// reaches `long_threshold_s` lifts it to `ratio × timeout`. With several tools in the batch each
     /// tool is estimated separately and the batch takes the maximum — the
     /// wait cannot end before its slowest tool.
     pub fn base_wait_s(
@@ -191,10 +191,17 @@ impl ToolWaitHistory {
         timeout_s: f64,
         settings: &SchedulerSettings,
     ) -> f64 {
+        let base = self.median_wait_s(session, tools, settings);
+        // A long-tool-prone session RAISES the base, never lowers it.
         if self.long_tool_prone(session, settings) && timeout_s >= settings.long_threshold_s as f64
         {
-            return self.long_ratio(session, settings) * timeout_s;
+            return base.max(self.long_ratio(session, settings) * timeout_s);
         }
+        base
+    }
+
+    /// The history-only base: medians, else `default_short_s`.
+    fn median_wait_s(&self, session: &str, tools: &[&str], settings: &SchedulerSettings) -> f64 {
         let names: Vec<&str> = if tools.is_empty() {
             vec![""]
         } else {
