@@ -38,6 +38,11 @@ settings:
                                  # /api/blobs/{digest} keeps its own 1 GiB allowance.
   model_aliases:                 # serve a model under another name (case-insensitive), applied before routing,
     codex-auto-review: Qwen3.8-Flash-Next   # the model policy and metrics; reloaded with the config (default none)
+    code:                          # an alias may rank several targets (lower number first, equal shares):
+      Qwen3.8-27B: 1               # the request runs the top-ranked target that can serve now
+      gemma3:27b: 2
+  fallback_model: llama3:latest    # answer a request no online backend serves with this model (or alias);
+                                   # commented out = off — the request fails or waits as before
   ip_identity: true              # requests with no tenant key and no X-User-ID queue as ip-<address>;
                                  # false = they all share "anonymous" (default true)
   # label_autopin: false         # label autopin: a key no tenant owns that reads <tenant>:<label>
@@ -112,7 +117,7 @@ Flags win over `appconf.yaml` when given.
 | Flag | Overrides | Meaning |
 | --- | --- | --- |
 | `-c, --model-config <path>` | — | the configuration file (default `appconf.yaml`) |
-| `-b, --backend-urls <a,b,…>` | `backends` | comma-separated backend URLs (`--ollama-urls` is an alias); when given, the Backends page is read-only |
+| `-b, --backend-urls <a,b,…>` | `backends` | comma-separated backend URLs (`--ollama-urls` is an alias); when given, the Models page's Backends tab is read-only |
 | `-p, --port <n>` | `settings.port` | listen port (default 11435) |
 | `-H, --host <addr>` | `settings.host` | bind interface (default `127.0.0.1`) |
 | `-t, --timeout <secs>` | `settings.timeout` | per-request timeout (default 300) |
@@ -147,6 +152,16 @@ Read only by the Docker image's entrypoint script, which turns them into command
 ## Model aliases and Olla-style paths
 
 `settings.model_aliases` lets clients ask for a model under another name: a request whose `model` matches an alias (any case) is rewritten to the target before routing, so the model policy, logs and metrics all see the real name. Olla-style URLs (`/olla/openai/v1/...`, `/olla/proxy/api/...`) are accepted too and served as the plain routes, so a client set up for Olla only needs a new port. Only known routes are served behind those prefixes.
+
+An alias may rank several targets — `alias: { model: priority }` instead of `alias: model`. A request then runs the **highest-priority target that can serve now** (online, enabled, model listed): a busy or offline target drops to the next tier instead of making the request wait; equal numbers share, and the emptiest backend wins the tie; when nothing ranked can serve, the request queues behind the first-ranked target. Tiers are a preference, never a promise. The [Models page](web-ui.md) edits aliases in both forms — the first UI edit moves a flat `alias: model` entry to the ranked form.
+
+## Fallback model
+
+`settings.fallback_model` (default: unset — off) names a model, or an alias, that answers a request for a model **no enabled online backend lists**. The swap happens once, after aliases and before routing: `ghost:9b` arrives and runs as the fallback, while `model` — the name the client asked for — stays in the logs and metrics beside the real served name, which the task record also keeps. An alias fallback resolves through the normal ranked alias path, and the fallback itself is never applied a second time: if nothing serves its target either, the request follows the normal path under the fallback name. A hidden model keeps its immediate 404 even with a fallback — a hide rule is an explicit no. Set it in **Settings**, or edit it on the **Models → Aliases** tab.
+
+## Per-model backend priority
+
+The **Models → Models** tab ranks a model's backends: tier 1 is tried first, and a request keeps only the lowest tier among the backends that can serve *now* — a tier-1 backend that is offline or full drops the request to tier 2 (preference, never a wait). Backends without a tier tie with each other, as they always did: emptiest first. Tiers live beside the serve/hide policy in `models.yaml` and apply to every path that routes that model, not only the tab. Hidden stays global: per-backend rows set priority, never visibility.
 
 ## Decision-model backends (System One)
 
