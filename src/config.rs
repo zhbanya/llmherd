@@ -182,6 +182,12 @@ pub struct Settings {
     /// config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_aliases: Option<std::collections::BTreeMap<String, AliasTargets>>,
+    /// Fallback answer for an unserved request, off unless set: a request that
+    /// (after aliases) names a model no enabled online backend lists runs as
+    /// this model — or, when it names an alias, through that alias once. A
+    /// hidden model keeps its immediate 404 instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_model: Option<String>,
     /// Identify requests that carry neither a tenant key nor `X-User-ID` by
     /// their address, as `ip-<address>` (default true). False: they all
     /// share the `anonymous` queue.
@@ -812,7 +818,8 @@ impl Settings {
         }
         pick!(
             port, host, timeout, load_keep_alive, allow_all_routes, stuck_timeout,
-            max_concurrent_per_backend, detect_backend_slots, model_aliases, ip_identity,
+            max_concurrent_per_backend, detect_backend_slots, model_aliases, fallback_model,
+            ip_identity,
             label_autopin,
             sticky_routing, sticky_ttl, sticky_lag, sticky_max_entries, tenant_priority,
             request_log_path, request_log_max_bytes, request_log_max_files,
@@ -1274,6 +1281,24 @@ models:
     /// A flat alias keeps its one-target shape; a ranked map sorts by tier then
     /// name and reads a zero tier as 1. Blank names, an empty ranked map and an
     /// empty target are refused.
+    #[test]
+    fn fallback_model_setting_parses_and_validates() {
+        let yaml = r#"
+backends:
+  - http://10.137.1.1:11434
+settings:
+  fallback_model: "llama3:latest"
+"#;
+        let tmp = std::env::temp_dir().join("llmherd_test_fb.yaml");
+        std::fs::write(&tmp, yaml).unwrap();
+        let cfg = load_config(tmp.to_str().unwrap()).unwrap();
+        assert_eq!(cfg.settings.fallback_model.as_deref(), Some("llama3:latest"));
+        cfg.settings.validate().unwrap();
+        // Unset is the default: off.
+        assert_eq!(Settings::default().fallback_model, None);
+        Settings::default().validate().unwrap();
+    }
+
     #[test]
     fn ranked_alias_values_parse_and_validate() {
         let yaml = r#"

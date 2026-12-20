@@ -58,6 +58,19 @@ fn extract_requested_model(body: &[u8]) -> Option<String> {
         .and_then(|m| m.model)
 }
 
+/// The body with its `model` set to `target`. A body that is not a JSON
+/// object passes through untouched (the caller's bytes stay as they were).
+fn body_with_model(body: Bytes, target: &str) -> Bytes {
+    let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return body;
+    };
+    let Some(obj) = json.as_object_mut() else {
+        return body;
+    };
+    obj.insert("model".to_string(), serde_json::Value::String(target.to_string()));
+    serde_json::to_vec(&json).map(Bytes::from).unwrap_or(body)
+}
+
 pub enum ResponsePart {
     Status(StatusCode, HeaderMap),
     Chunk(Bytes),
@@ -887,6 +900,8 @@ pub struct AppState {
     /// Model aliases, keyed by lowercase alias (`settings.model_aliases`); each
     /// value is the alias's targets ordered by tier.
     pub model_aliases: Mutex<HashMap<String, Vec<(String, u8)>>>,
+    /// The fallback model or alias (`settings.fallback_model`); `None` = off.
+    pub fallback_model: Mutex<Option<String>>,
     /// Keyless requests without `X-User-ID` queue as `ip-<address>`
     /// (`settings.ip_identity`, default on).
     pub ip_identity: std::sync::atomic::AtomicBool,
@@ -2619,6 +2634,7 @@ impl AppState {
             max_concurrent_per_backend: std::sync::atomic::AtomicU32::new(max_concurrent_per_backend),
             detect_slots: std::sync::atomic::AtomicBool::new(true),
             model_aliases: Mutex::new(HashMap::new()),
+            fallback_model: Mutex::new(None),
             ip_identity: std::sync::atomic::AtomicBool::new(true),
             model_limits: Mutex::new(build_model_limits(&model_config)),
             model_config: Mutex::new(model_config),
@@ -2890,24 +2906,57 @@ impl AppState {
             Some(t) => t,
             None => return body,
         };
-        let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&body) else {
-            return body;
-        };
-        let Some(obj) = json.as_object_mut() else {
-            return body;
-        };
         // A flat alias whose target already matches the request needs no swap.
-        if obj.get("model").and_then(|v| v.as_str()) == Some(target.as_str()) {
+        if extract_requested_model(&body).is_some_and(|m| m == target) {
             return body;
         }
-        debug!("model alias: {:?} -> {}", obj.get("model"), target);
-        obj.insert("model".to_string(), serde_json::Value::String(target));
-        serde_json::to_vec(&json).map(Bytes::from).unwrap_or(body)
+        debug!("model alias: {:?} -> {}", extract_requested_model(&body), target);
+        body_with_model(body, &target)
     }
 
     /// The `model` metric label for a request (see [`model_label_in`]).
     pub fn model_label(&self, requested: Option<&str>) -> String {
         model_label_in(&self.backends.lock_or_recover(), requested)
+    }
+
+    /// Replace the fallback model (`settings.fallback_model`); blank reads as
+    /// off (`None`).
+    pub fn set_fallback_model(&self, fb: Option<&str>) {
+        *self.fallback_model.lock_or_recover() =
+            fb.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    }
+
+    /// True when at least one enabled backend is online and none of the online
+    /// enabled backends lists `requested` — the case the fallback exists for.
+    /// Zero online backends is *not* unserved: then the proxy itself is down
+    /// and the queue still waits out `stuck_timeout` for it.
+    pub fn model_unserved(&self, requested: &str) -> bool {
+        let backends = self.backends.lock_or_recover();
+        let able = |b: &BackendStatus| b.is_online && !b.disabled;
+        backends.iter().any(able)
+            && !backends.iter().any(|b| {
+                able(b)
+                    && b.available_models
+                        .iter()
+                        .any(|m| name_matches_listed(requested, m))
+            })
+    }
+
+    /// The fallback answer for a request that names `requested`: the configured
+    /// fallback when one is set and nothing online serves the request. A
+    /// fallback that names an alias resolves once through the alias table;
+    /// `None` when off, when the request is served, when the proxy has nothing
+    /// online at all, or when the answer would equal the ask (the no-loop rule:
+    /// a fallback is applied once, never twice).
+    pub fn fallback_target(&self, requested: &str) -> Option<String> {
+        let fb = self.fallback_model.lock_or_recover().clone()?;
+        let asked = requested.trim();
+        if fb.eq_ignore_ascii_case(asked) || !self.model_unserved(asked) {
+            return None;
+        }
+        let target = self.alias_target(&fb).unwrap_or(fb);
+        let target = target.trim().to_string();
+        (!target.eq_ignore_ascii_case(asked)).then_some(target)
     }
 
     /// The current model policy, without holding its lock afterwards.
@@ -6180,7 +6229,7 @@ pub async fn proxy_handler(
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     }
     let ip = addr.ip();
-    let body = state.apply_model_alias(body);
+    let mut body = state.apply_model_alias(body);
     // A tenant key decides the queue identity and beats `X-User-ID`, so a key
     // holder cannot hop queues. No key, or one no tenant owns, falls back to
     // `X-User-ID` as before.
@@ -6367,6 +6416,33 @@ pub async fn proxy_handler(
         return model_not_found(&path, model);
     }
 
+    // Fallback model (`settings.fallback_model`, off by default): a request
+    // whose (alias-resolved) name no online backend serves is answered under
+    // the fallback instead of waiting out stuck_timeout. The swap runs once,
+    // here, and a note beside the request records it; metrics and this
+    // request's log rows keep the name that was asked for. A hidden name was
+    // answered 404 above — a hide rule is an explicit "no", a fallback is not.
+    let mut served_model = requested_model.clone();
+    if let Some(asked) = requested_model.as_deref()
+        && let Some(target) = state.fallback_target(asked)
+    {
+        info!("model '{}' is served by no backend; the fallback answers as '{}'", asked, target);
+        body = body_with_model(body, &target);
+        served_model = Some(target.clone());
+        state.log_event(LogEvent {
+            at: std::time::SystemTime::now(),
+            dir: "CTL",
+            user: user_id.clone(),
+            model: Some(asked.to_string()),
+            backend: None,
+            info: format!("fallback '{asked}' -> '{target}'"),
+            content: None,
+            rid: None,
+            session: None,
+            redacted: false,
+        });
+    }
+
     let task_method = method.as_str().to_string();
     let sticky = StickyMode::from_u8(
         state
@@ -6482,7 +6558,7 @@ pub async fn proxy_handler(
         headers: task_headers,
         responder: tx,
         body,
-        requested_model: requested_model.clone(),
+        requested_model: served_model,
         stuck_warned: false,
         cache_passes: 0,
         queued_at: std::time::Instant::now(),
@@ -8521,6 +8597,83 @@ mod tests {
         let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.expect("body");
         let v: serde_json::Value = serde_json::from_slice(&body).expect("json");
         assert_eq!(v["error"]["code"], "model_not_found");
+    }
+
+    /// The fallback (settings.fallback_model): off by default; an ask nothing
+    /// online serves runs under the fallback and the swap is recorded; a
+    /// served name is left alone.
+    #[tokio::test]
+    async fn fallback_model_serves_unserved_request() {
+        let (url, calls) = spawn_recording_backend().await;
+        let state = new_test_state(vec![url]);
+        arm_ollama_backend(&state, None); // online, listing "llama3"
+
+        // Off by default: an unserved ask stays itself.
+        assert_eq!(state.fallback_target("ghost:9b"), None);
+        state.set_fallback_model(Some("llama3"));
+        assert_eq!(state.fallback_target("ghost:9b").as_deref(), Some("llama3"));
+        assert_eq!(state.fallback_target("llama3"), None, "a served name is left alone");
+
+        let worker = tokio::spawn(run_worker(state.clone()));
+        let res = proxy_handler(
+            State(state.clone()),
+            ConnectInfo("127.0.0.1:41030".parse().expect("addr")),
+            Method::POST,
+            HeaderMap::new(),
+            axum::extract::OriginalUri("/api/chat".parse().expect("uri")),
+            Bytes::from_static(br#"{"model":"ghost:9b","messages":[]}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(res.into_body(), usize::MAX).await;
+        worker.abort();
+        assert!(calls.lock_or_recover().iter().any(|(p, _)| p == "/api/chat"));
+    }
+
+    /// The fallback may name an alias: that alias's top-ranked target answers,
+    /// and the fallback is applied once — a fallback never fires a second time.
+    #[tokio::test]
+    async fn fallback_may_name_an_alias_once() {
+        let state = new_test_state(vec!["http://a:1".into()]);
+        state.backends.lock_or_recover()[0].is_online = true;
+        state.backends.lock_or_recover()[0].available_models = Arc::new(set(&["small"]));
+        let aliases: std::collections::BTreeMap<String, crate::config::AliasTargets> = [
+            (
+                "code".to_string(),
+                crate::config::AliasTargets::Flat("small".into()),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        state.set_model_aliases(Some(&aliases));
+        state.set_fallback_model(Some("code"));
+        assert_eq!(state.fallback_target("ghost:9b").as_deref(), Some("small"));
+        // A fallback naming a model nobody lists still applies — once: the
+        // request then follows the normal path under that name.
+        state.set_fallback_model(Some("elsewhere"));
+        assert_eq!(state.fallback_target("ghost:9b").as_deref(), Some("elsewhere"));
+    }
+
+    /// A hidden model keeps its immediate 404 with a fallback set: a hide rule
+    /// is an explicit operator "no".
+    #[tokio::test]
+    async fn hidden_model_still_404_with_fallback() {
+        let state = new_test_state(vec!["http://127.0.0.1:9".into()]);
+        state.backends.lock_or_recover()[0].available_models = Arc::new(set(&["llama3:latest"]));
+        hide_models(&state, "llama3:latest", vec![]);
+        state.set_fallback_model(Some("llama3:latest"));
+        let res = proxy_handler(
+            State(state.clone()),
+            ConnectInfo("127.0.0.1:41030".parse().expect("addr")),
+            Method::POST,
+            HeaderMap::new(),
+            axum::extract::OriginalUri("/v1/chat/completions".parse().expect("uri")),
+            Bytes::from_static(br#"{"model":"llama3:latest","messages":[]}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 
     /// An aliased request reaches the backend as valid JSON even though the
