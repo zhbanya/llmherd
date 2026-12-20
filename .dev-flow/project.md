@@ -64,7 +64,8 @@ specs = openspec
 
 - [ ] (ui) rendered mockups attached for every changed screen
 
-Any change to a `src/web` screen or the dashboard is a UI flow: start it with `flow start <slug> --ui` so Approve? demands mockups from the start (retrofitting `--ui` later is a restart).
+Any change to a `src/web` screen or the dashboard is a UI flow: start it with `flow start <slug> --ui` so Approve? demands mockups from the start (retrofitting `--ui`
+later means re-running the flow start).
 
 OpenSpec delta rules `flow spec check` enforces: a requirement name may appear in only ONE delta block per change — after a RENAMED block do not repeat a MODIFIED or REMOVED block of the same name; REMOVED blocks are names-only plus **Reason** and **Migration**; every requirement text stays ≤500 chars (put detail in its scenarios); a flow-verify step for a name two capabilities share writes it `<capability>/<name>`.
 
@@ -84,19 +85,22 @@ healthWait = 0
 ```flow-check health
 cargo build --release -q || exit 1
 cfg="$(git rev-parse --path-format=absolute --git-common-dir)/../config/appconf.yaml"
-port=""; for p in $(seq 8100 8199); do ss -ltn | grep -q ":$p " || { port=$p; break; }; done
-[ -n "$port" ] || { echo "no free port in 8100-8199"; exit 1; }
+port=""; for p in $(seq 8100 8119); do ss -ltn | grep -q ":$p " && continue
+port=$p
 target/release/llmherd --no-tui -c "$cfg" --port "$port" >/tmp/devflow-health.log 2>&1 & pid=$!
 for i in $(seq 1 15); do curl -fs "http://127.0.0.1:$port/health" >/dev/null && break; sleep 1; done
 curl -fs "http://127.0.0.1:$port/health"; rc=$?
 kill $pid 2>/dev/null; for i in 1 2 3 4 5; do kill -0 $pid 2>/dev/null || break; sleep 1; done
 kill -9 $pid 2>/dev/null; wait $pid 2>/dev/null
+[ $rc -eq 0 ] && break; done
+[ -n "$port" ] || { echo "no free port in 8100-8119"; exit 1; }
 exit $rc
 ```
 
 The health probe builds first (`flow check` runs no build, and a fresh worktree has no binary), reads the
 main checkout's untracked `config/` through `git rev-parse --git-common-dir` (worktrees carry no config),
-picks a free port ≥ 8100 at run time (fixed ports on this host get squatted by other projects and by
+picks a free port ≥ 8100 at run time and retries the next port if the probe still fails (a parallel
+flow may grab the same port in between — fixed ports on this host get squatted by other projects and by
 stale deleted-exe instances), waits up to 15 s for readiness, and stops its instance with TERM, then
 KILL — a bare `kill` once left a zombie holding its probe port that answered a later probe for the
 wrong build. It retries itself, hence `healthWait = 0`.
@@ -104,9 +108,9 @@ wrong build. It retries itself, hence `healthWait = 0`.
 The repo is not rustfmt-clean under the pinned toolchain (a `cargo fmt` drive-by reformats ~17 files):
 hand-format new code to the surrounding style and never run a `cargo fmt` sweep inside a feature flow.
 
-Host toolchain: rustup lives in `~/.cargo`; every cargo call needs `export PATH=$HOME/.cargo/bin:$PATH`.
-`rust-analyzer` is installed there — keep it on PATH or every Rust write comes back unconfirmed;
-`marksman` is not installed, so markdown writes never confirm. An "unconfirmed — no primary language
+Host toolchain: rustup lives in `~/.cargo`; `cargo` is reachable there via a `~/.local/bin` symlink, but
+`rust-analyzer` is not on PATH — start cargo shells with `export PATH=$HOME/.cargo/bin:$PATH` or every
+Rust write comes back unconfirmed; `marksman` is not installed, so markdown writes never confirm. An "unconfirmed — no primary language
 server" write result means nothing type-checked that file; it is not an advisory hint. Only
 `cargo clippy --all-targets` + `cargo test` (and `node --check` for the web JS) judge edits — run them
 before believing a change.
