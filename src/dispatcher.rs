@@ -84,6 +84,11 @@ pub struct Task {
     pub body: Bytes,
     pub responder: mpsc::Sender<ResponsePart>,
     pub requested_model: Option<String>,
+    /// When the fallback model rewrote the request, the name the client asked
+    /// for: metric labels and the request's log rows keep it, while
+    /// `requested_model` carries the name that actually routes. `None` when
+    /// nothing was rewritten.
+    pub asked_model: Option<String>,
     /// Set once a "no backend available" warning has been logged for this
     /// task, so stuck requests are visible without spamming the log.
     pub stuck_warned: bool,
@@ -2859,10 +2864,12 @@ impl AppState {
 
     /// The alias resolution for one requested name (`None` when it names no
     /// alias). A single target answers directly. Ranked targets are filtered to
-    /// those that can serve now — an enabled online backend lists the name and
-    /// has a free slot — and the lowest tier among them wins, ties going to the
-    /// target whose serving backends are emptiest. When none can serve now, the
-    /// first-ranked target answers and the request queues as usual.
+    /// those that can serve now — an enabled online backend lists the name, no
+    /// hide rule blocks it everywhere, and a slot is free — and the lowest tier
+    /// among them wins, ties going to the target whose serving backends are
+    /// emptiest. A hidden target cannot serve now and drops like a full one;
+    /// when none can serve now, the first-ranked target answers and the request
+    /// queues (or is refused) as usual.
     pub fn alias_target(&self, requested: &str) -> Option<String> {
         let targets = {
             let aliases = self.model_aliases.lock_or_recover();
@@ -2872,6 +2879,7 @@ impl AppState {
             return Some(targets[0].0.clone());
         }
         let backends = self.backends.lock_or_recover();
+        let policy = self.model_policy();
         // The most free slots any enabled online backend has for this model;
         // `None` when nothing lists it — the normal path owns that case.
         let idle = |model: &str| -> Option<usize> {
@@ -2883,6 +2891,7 @@ impl AppState {
                         && b.available_models
                             .iter()
                             .any(|m| name_matches_listed(model, m))
+                        && policy_allows(&policy, model, &b.url, &b.available_models)
                 })
                 .map(|b| self.free_slots(b, false))
                 .max()
@@ -2944,10 +2953,12 @@ impl AppState {
 
     /// The fallback answer for a request that names `requested`: the configured
     /// fallback when one is set and nothing online serves the request. A
-    /// fallback that names an alias resolves once through the alias table;
-    /// `None` when off, when the request is served, when the proxy has nothing
-    /// online at all, or when the answer would equal the ask (the no-loop rule:
-    /// a fallback is applied once, never twice).
+    /// fallback that names an alias resolves once through the alias table; a
+    /// fallback the policy hides everywhere is refused — a hide rule is an
+    /// explicit "no", a fallback is not. `None` when off, when the request is
+    /// served, when the proxy has nothing online at all, or when the answer
+    /// would equal the ask (the no-loop rule: a fallback is applied once,
+    /// never twice).
     pub fn fallback_target(&self, requested: &str) -> Option<String> {
         let fb = self.fallback_model.lock_or_recover().clone()?;
         let asked = requested.trim();
@@ -2956,6 +2967,9 @@ impl AppState {
         }
         let target = self.alias_target(&fb).unwrap_or(fb);
         let target = target.trim().to_string();
+        if self.model_blocked(&target) {
+            return None;
+        }
         (!target.eq_ignore_ascii_case(asked)).then_some(target)
     }
 
@@ -5273,10 +5287,13 @@ pub async fn run_worker(state: Arc<AppState>) {
                 let url = format!("{}{}", backend_url, task.path);
 
                 tokio::spawn(async move {
-                    let log_model = task.requested_model.clone();
+                    // A fallback rewrite keeps the client's name in the labels
+                    // and the log rows; the task routes under the served name.
+                    let log_model = task.asked_model.clone().or_else(|| task.requested_model.clone());
                     let route_families = families_for_route(&task.method, &task.path);
                     // Metric labels, fixed for the request's lifetime.
-                    let m_model = state_clone.model_label(task.requested_model.as_deref());
+                    let m_model = state_clone
+                        .model_label(task.asked_model.as_deref().or(task.requested_model.as_deref()));
                     let m_endpoint = route_template(&task.path);
                     let m_backend = crate::metrics::backend_label(&backend_url);
                     let m_key = task.key_label.clone();
@@ -6444,6 +6461,10 @@ pub async fn proxy_handler(
     }
 
     let task_method = method.as_str().to_string();
+    // When the fallback rewrote the ask, the task carries both names: routing
+    // uses the served one, labels and logs keep the asked one.
+    let asked_model =
+        if served_model != requested_model { requested_model.clone() } else { None };
     let sticky = StickyMode::from_u8(
         state
             .sticky_mode
@@ -6559,6 +6580,7 @@ pub async fn proxy_handler(
         responder: tx,
         body,
         requested_model: served_model,
+        asked_model,
         stuck_warned: false,
         cache_passes: 0,
         queued_at: std::time::Instant::now(),
@@ -7501,6 +7523,7 @@ mod tests {
             body: Bytes::from(format!(r#"{{"model":"{model}","messages":[]}}"#)),
             responder,
             requested_model: Some(model.to_string()),
+        asked_model: None,
             stuck_warned: false,
             cache_passes: 0,
             queued_at: std::time::Instant::now(),
@@ -7577,6 +7600,7 @@ mod tests {
                 body: Bytes::from(r#"{"model":"no-such-model-xyz","messages":[]}"#),
                 responder: tx,
                 requested_model: Some("no-such-model-xyz".to_string()),
+        asked_model: None,
                 stuck_warned: false,
                 cache_passes: 0,
                 queued_at: std::time::Instant::now(),
@@ -7673,6 +7697,7 @@ mod tests {
                 body,
                 responder: tx,
                 requested_model: Some("llama3".to_string()),
+        asked_model: None,
                 stuck_warned: false,
                 cache_passes: 0,
                 queued_at: std::time::Instant::now(),
@@ -8054,6 +8079,7 @@ mod tests {
             body: Bytes::from_static(b"{}"),
             responder: tx,
             requested_model: None,
+        asked_model: None,
             stuck_warned: false,
             cache_passes: 0,
             queued_at: std::time::Instant::now(),
@@ -8676,6 +8702,81 @@ mod tests {
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 
+    /// A ranked alias drops a hidden target like a full one: the hidden tier-1
+    /// model cannot serve now, so the tier-2 target answers.
+    #[test]
+    fn ranked_alias_drops_a_hidden_target() {
+        let state = new_test_state(vec!["http://a:1".into(), "http://b:2".into()]);
+        {
+            let mut bs = state.backends.lock_or_recover();
+            bs[0].is_online = true;
+            bs[0].available_models = Arc::new(set(&["big"]));
+            bs[1].is_online = true;
+            bs[1].available_models = Arc::new(set(&["small"]));
+        }
+        let ranked: std::collections::BTreeMap<String, u8> =
+            [("big".to_string(), 1u8), ("small".to_string(), 2u8)]
+                .into_iter()
+                .collect();
+        let aliases: std::collections::BTreeMap<String, crate::config::AliasTargets> =
+            [("code".to_string(), crate::config::AliasTargets::Ranked(ranked))]
+                .into_iter()
+                .collect();
+        state.set_model_aliases(Some(&aliases));
+        assert_eq!(state.alias_target("code").as_deref(), Some("big"));
+        hide_models(&state, "big", vec![]);
+        assert_eq!(state.alias_target("code").as_deref(), Some("small"));
+    }
+
+    /// A fallback the policy hides everywhere is refused: the request follows
+    /// the normal path instead of running under a name the operator said no to.
+    #[test]
+    fn a_hidden_fallback_is_refused() {
+        let state = new_test_state(vec!["http://a:1".into()]);
+        state.backends.lock_or_recover()[0].is_online = true;
+        state.backends.lock_or_recover()[0].available_models = Arc::new(set(&["llama3"]));
+        state.set_fallback_model(Some("llama3"));
+        assert_eq!(state.fallback_target("ghost:9b").as_deref(), Some("llama3"));
+        hide_models(&state, "llama3", vec![]);
+        assert_eq!(state.fallback_target("ghost:9b"), None);
+    }
+
+    /// Metrics and the request's log rows keep the name the client asked for;
+    /// only the backend sees the fallback's name (the recording backend here
+    /// serves anything, so the request completes under the fallback).
+    #[tokio::test]
+    async fn fallback_keeps_the_requested_name_in_the_log() {
+        let (url, _calls) = spawn_recording_backend().await;
+        let state = new_test_state(vec![url]);
+        arm_ollama_backend(&state, None); // online, listing "llama3"
+        state.set_fallback_model(Some("llama3"));
+        let worker = tokio::spawn(run_worker(state.clone()));
+        let res = proxy_handler(
+            State(state.clone()),
+            ConnectInfo("127.0.0.1:41031".parse().expect("addr")),
+            Method::POST,
+            HeaderMap::new(),
+            axum::extract::OriginalUri("/api/chat".parse().expect("uri")),
+            Bytes::from_static(br#"{"model":"ghost:9b","messages":[]}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(res.into_body(), usize::MAX).await;
+        worker.abort();
+        // The OUT row names the ask, and a CTL row records the swap.
+        let logs = state.logs.lock_or_recover();
+        assert!(
+            logs.iter()
+                .any(|e| e.dir == "OUT" && e.model.as_deref() == Some("ghost:9b")),
+            "log rows keep the requested name"
+        );
+        assert!(
+            logs.iter().any(|e| e.dir == "CTL" && e.info.contains("fallback")),
+            "a note beside the request records the fallback"
+        );
+    }
+
     /// An aliased request reaches the backend as valid JSON even though the
     /// rewritten body is longer than the client's `Content-Length`.
     #[tokio::test]
@@ -8955,6 +9056,7 @@ mod tests {
                 body,
                 responder: tx,
                 requested_model: Some("qwen3.8-27b".to_string()),
+        asked_model: None,
                 stuck_warned: false,
                 cache_passes: 0,
                 queued_at: std::time::Instant::now(),
@@ -10037,6 +10139,7 @@ mod tests {
                     body: Bytes::from_static(b"{}"),
                     responder: tx,
                     requested_model: None,
+        asked_model: None,
                     stuck_warned: false,
                     cache_passes: 0,
                     queued_at: std::time::Instant::now(),
@@ -10139,6 +10242,7 @@ mod tests {
             body: Bytes::from_static(b"{}"),
             responder: tx,
             requested_model: Some("m".into()),
+        asked_model: None,
             stuck_warned: false,
             cache_passes: 0,
             queued_at: std::time::Instant::now(),
@@ -10609,6 +10713,7 @@ mod tests {
                 body,
                 responder: tx,
                 requested_model: Some("qwen3.8-27b".into()),
+        asked_model: None,
                 stuck_warned: false,
                 cache_passes: 0,
                 queued_at: std::time::Instant::now(),
@@ -10937,6 +11042,7 @@ mod tests {
                 body,
                 responder: tx,
                 requested_model: Some(model.to_string()),
+        asked_model: None,
                 stuck_warned: false,
                 cache_passes: 0,
                 queued_at: std::time::Instant::now(),
@@ -11427,6 +11533,7 @@ mod tests {
                     body: Bytes::from_static(b"{}"),
                     responder: tx,
                     requested_model: None,
+        asked_model: None,
                     stuck_warned: false,
                     cache_passes: 0,
                     queued_at: now,
@@ -11889,6 +11996,7 @@ mod tests {
                 body: Bytes::new(),
                 responder: tx,
                 requested_model: None,
+        asked_model: None,
                 stuck_warned: false,
                 cache_passes: 0,
                 queued_at: std::time::Instant::now(),
@@ -12059,6 +12167,7 @@ mod tests {
                 body: Bytes::from(format!(r#"{{"model":"{}","messages":[]}}"#, model)),
                 responder: tx,
                 requested_model: Some(model.to_string()),
+        asked_model: None,
                 stuck_warned: false,
                 cache_passes: 0,
                 queued_at: std::time::Instant::now(),

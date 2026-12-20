@@ -881,9 +881,6 @@ td.msub { padding-left: 30px; }
 .src { font-size: 11.5px; padding: 1px 7px; border-radius: 9px; background: var(--bgColor-muted); border: 1px solid var(--borderColor-default); color: var(--fgColor-muted); white-space: nowrap; }
 .src.file { color: var(--fgColor-default); }
 .src.locked, .src.cli, .src.env { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
-.aliases { display: flex; flex-direction: column; gap: 6px; }
-.alias-row { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) 34px; gap: 6px; align-items: center; }
-.alias-row input { min-width: 0; width: 100%; }
 .secret { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
 .secret .keybox { width: 100%; }
 .secret .keybox code { font-size: 11.5px; }

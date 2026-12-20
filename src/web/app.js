@@ -5244,7 +5244,8 @@ async function aliasDialog(existing) {
   const form = $('form', dlg);
   form.reset();
   $('[data-title]', dlg).textContent = existing ? `Edit ${existing}` : 'Add alias';
-  const aliases = S.settings?.fields.find(f => f.key === 'model_aliases')?.value || {};
+  // A copy: a failed write must not leave the editor's map living in S.settings.
+  const aliases = { ...(S.settings?.fields.find(f => f.key === 'model_aliases')?.value || {}) };
   const models = [...new Set((S.state?.backends || []).flatMap(b => b.models_available))].sort();
   if (!models.length) models.push('');
   const rows = $('[data-rows]', dlg);
@@ -6023,7 +6024,9 @@ $('#models-list').addEventListener('change', async e => {
 $('#aliases-wrap').addEventListener('change', async e => {
   const sel = e.target.closest('#fallback-select');
   if (!sel) return;
-  const was = sel.value;
+  // The stored value, not the select's — on a failed write the select already
+  // shows the new pick, and rolling back to that would roll back nothing.
+  const was = S.settings?.fields.find(f => f.key === 'fallback_model')?.value || '';
   try {
     settingsChanged(await api('PUT', 'settings', { set: { fallback_model: sel.value } }));
     toast(sel.value ? `Fallback: ${sel.value}` : 'Fallback off');
@@ -6088,7 +6091,12 @@ function route() {
   }
   page = page.split('/')[0];
   if (page === 'clients' || page === 'users') page = 'tenants';  // #clients and Users both open the Tenants page
-  if (page === 'backends') page = 'models';  // the Backends page became the Models page; old bookmarks land here
+  if (page === 'backends') {
+    // The Backends page became the Models page; old bookmarks land on its Backends tab.
+    S.modelsTab = 'backends';
+    try { localStorage.setItem('omq.modelsTab', 'backends'); } catch { /* storage blocked */ }
+    page = 'models';
+  }
   if (page === 'blocked') page = 'tenants';  // Blocked merged into Tenants as a section
   // A pasted or edited `#<page>?…` address is a log to open, once the page's own
   // data has arrived (maybeOpenDeepLink runs at the end of every poll).

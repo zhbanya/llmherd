@@ -161,7 +161,7 @@ An alias may rank several targets — `alias: { model: priority }` instead of `a
 
 ## Per-model backend priority
 
-The **Models → Models** tab ranks a model's backends: tier 1 is tried first, and a request keeps only the lowest tier among the backends that can serve *now* — a tier-1 backend that is offline or full drops the request to tier 2 (preference, never a wait). Backends without a tier tie with each other, as they always did: emptiest first. Tiers live beside the serve/hide policy in `models.yaml` and apply to every path that routes that model, not only the tab. Hidden stays global: per-backend rows set priority, never visibility.
+The **Models → Models** tab ranks a model's backends: tier 1 is tried first, and a request keeps only the lowest tier among the backends that can serve *now* — a tier-1 backend that is offline or full drops the request to tier 2 (preference, never a wait). Backends without a tier tie with each other, as they always did: emptiest first. A tier also outranks sticky affinity: a conversation whose remembered backend sits in a higher tier moves to the preferred backend and pays the re-prefill. Tiers live beside the serve/hide policy in `models.yaml` and apply to every path that routes that model, not only the tab. Hidden stays global: per-backend rows set priority, never visibility.
 
 ## Decision-model backends (System One)
 
