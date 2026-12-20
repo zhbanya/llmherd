@@ -40,7 +40,9 @@ const S = {
   openTenants: new Set(),    // registered tenants whose key rows are shown
   demoTenantsSeeded: false,  // demo mode opens them all once, for static renders
   tenantFilter: 'all',       // all | registered | unregistered
-  modelPolicy: null,         // { mode, rules } from api/models
+  modelPolicy: null,         // { mode, rules, priorities } from api/models
+  modelsTab: storedModelsTab(), // the Models page tab: backends | models | aliases
+  openModels: new Set(),     // model names whose per-backend rows are shown on the Models tab
   overview: null,            // api/overview for the chosen window and filters
   filters: storedFilters(),  // the filter modal's selection (time, identity, lists)
   us: storedUsage(),         // Usage page: how rows group and split (the scope is shared Filters)
@@ -97,6 +99,15 @@ function storedFilters() {
     return { ...d, win: ['5m', '15m', '30m', '1h', '24h', '48h'].includes(w) ? w : '15m', tenants: c ? [c] : [] };
   } catch { /* storage blocked */ }
   return d;
+}
+
+/** The Models page tab from the last visit (per browser). */
+function storedModelsTab() {
+  try {
+    const t = localStorage.getItem('omq.modelsTab');
+    if (t === 'models' || t === 'aliases') return t;
+  } catch { /* storage blocked */ }
+  return 'backends';
 }
 
 /** The Requests toggle from the last visit (per browser). */
@@ -414,9 +425,9 @@ async function poll() {
   try {
     const needLogs = S.page === 'logs' || !!deepPending;
     const needTenants = S.page === 'tenants' || !S.tenants.length;
-    const needModels = S.page === 'backends' || !S.modelPolicy;
+    const needModels = S.page === 'models' || !S.modelPolicy;
     const needOverview = S.page === 'overview';
-    const needSettings = S.page === 'settings' || S.page === 'backends' || S.page === 'tenants';
+    const needSettings = S.page === 'settings' || S.page === 'models' || S.page === 'tenants';
     const needReviews = S.page === 'reviews';
     const needUsage = S.page === 'usage';
     const usSeq = ++usageSeq;
@@ -478,7 +489,7 @@ function render() {
   renderFiltersBtn();
   ({
     overview: renderOverview,
-    backends: renderBackends,
+    models: renderModels,
     tenants: renderTenants,
     logs: renderLogs,
     reviews: renderReviews,
@@ -1958,6 +1969,158 @@ function renderBackends(st) {
   setHTML($('#backends'), `${note}<table class="table table-striped">
     <tr><th>Backend</th><th>Type</th><th class="num">Active</th><th class="num">Done</th><th>Models</th><th>Control</th>${editable ? '<th></th>' : ''}</tr>
     ${rows}</table>`);
+}
+
+/** The Models page's three tabs share one section: this picks the tab and
+ *  shows only its box. The tab radio strip lives in the static header; the
+ *  choice persists per browser and rides the hash (`#models/aliases`). */
+function renderModels(st) {
+  const tab = S.modelsTab;
+  $$('#models-tabs input').forEach(r => { r.checked = r.value === tab; });
+  $('#backends').style.display = tab === 'backends' ? '' : 'none';
+  $('#models-list').style.display = tab === 'models' ? '' : 'none';
+  $('#aliases-wrap').style.display = tab === 'aliases' ? '' : 'none';
+  // Aliases own their own editor; the backend tools belong to the other tabs.
+  const aliases = tab === 'aliases';
+  $('#models-policy-btn').style.display = aliases ? 'none' : '';
+  $('#bk-add-backend').style.display = aliases ? 'none' : '';
+  $('#bk-add-backend').hidden = aliases ? false : !!S.settings?.backends_locked;
+  if (aliases) $('#policy-count').hidden = true;
+  if (tab === 'backends') renderBackends(st);
+  else if (tab === 'models') renderModelsTab(st);
+  else renderAliasesTab(st);
+}
+
+/** A model is shown when at least one backend lists it and it is not hidden on
+ *  every backend that lists it (`models_hidden` already reflects the policy). */
+function servedModelRows(st) {
+  const rows = new Map();   // listed model name -> backends that list it
+  for (const b of st.backends) {
+    const hidden = new Set(b.models_hidden || []);
+    for (const m of b.models_available) {
+      if (!hidden.has(m)) {
+        if (!rows.has(m)) rows.set(m, []);
+        rows.get(m).push(b);
+      }
+    }
+  }
+  return [...rows].sort((a, b) => a[0].localeCompare(b[0]));
+}
+
+/** The tier stored for one (model, backend), or null when unranked. */
+function storedTier(model, url) {
+  const p = S.modelPolicy?.priorities;
+  const t = p && p[model] && p[model][url];
+  return Number.isInteger(t) && t >= 1 ? t : null;
+}
+
+/** The global switch is off when a global hide rule names this model exactly
+ *  (that is what `models/toggle` off writes; a glob hide still leaves it on). */
+function modelHiddenEverywhere(model) {
+  const p = S.modelPolicy;
+  if (!p) return false;
+  const eq = r => r.action === 'hide' && !r.backends.length
+    && r.pattern.toLowerCase() === model.toLowerCase();
+  if ((p.rules || []).some(eq)) return true;
+  return p.mode === 'allow' && !(p.rules || []).some(r =>
+    r.action === 'allow' && !r.backends.length
+    && (r.pattern === '*' || r.pattern.toLowerCase() === model.toLowerCase()));
+}
+
+/** A Models-tab chip for one backend of one model, as the row and a tier write
+ *  draw it: name, stored tier, offline mark. */
+function modelChipHtml(b, model) {
+  const t = storedTier(model, b.url);
+  return `<span class="Label${b.online ? '' : ' dim'}" data-tchip data-model="${esc(model)}" data-url="${esc(b.url)}" title="${esc(b.url)}${b.online ? '' : ' — offline'}">${esc(bkName(b.url))}${t ? ` · #${t}` : ''}${b.online ? '' : ' · offline'}</span>`;
+}
+
+/** Repaint one chip after a tier write. The opened row keeps its inputs — a
+ *  table redraw would drop what the operator is still typing in another row. */
+function repaintChip(model, url) {
+  const b = bkFind(url);
+  const chip = b && $$('#models-list [data-tchip]')
+    .find(c => c.dataset.model === model && c.dataset.url === url);
+  if (!chip) return;
+  const t = storedTier(model, url);
+  chip.textContent = `${bkName(url)}${t ? ` · #${t}` : ''}${b.online ? '' : ' · offline'}`;
+}
+
+function renderModelsTab(st) {
+  const box = $('#models-list');
+  const rows = servedModelRows(st);
+  if (!rows.length) {
+    setHTML(box, '<div class="empty">No served models</div>');
+    return;
+  }
+  const body = rows.map(([model, bs]) => {
+    const open = S.openModels.has(model);
+    const chips = bs.map(b => {
+      const loaded = b.models_loaded.includes(model);
+      const ctx = b.loaded_ctx?.[model];
+      return modelChipHtml(b, model)
+        + (loaded ? `<span class="Label Label--success">loaded${b.loaded_known && ctx ? ` · ${Math.round(ctx / 1024)}k ctx` : ''}</span>` : '');
+    }).join('');
+    const on = !modelHiddenEverywhere(model);
+    let html = `<tr class="bk-row ${open ? 'open' : ''}" data-action="toggle-model" data-model="${esc(model)}">
+      <td><span class="caret">${ico(open ? 'chevron-down' : 'chevron-right')}</span><span class="mono">${esc(model)}</span></td>
+      <td><span class="mcell">${chips}</span></td>
+      <td class="col-sw"><label class="switch" title="${on ? 'Served everywhere — hide it on every backend' : 'Hidden everywhere — serve it again'}">
+        <input type="checkbox" data-gserve data-model="${esc(model)}" ${on ? 'checked' : ''}><span></span></label></td></tr>`;
+    if (open) {
+      html += bs.map(b => {
+        const t = storedTier(model, b.url);
+        const loaded = b.models_loaded.includes(model);
+        return `<tr class="key-row">
+          <td class="keycell msub"><span class="bk-addr">${esc(bkName(b.url))}</span>${loaded ? '<span class="Label Label--success">loaded</span>' : b.online ? '<span class="dim">not loaded</span>' : '<span class="dim">offline</span>'}</td>
+          <td>Priority <input class="form-control prio" type="number" min="1" max="9" value="${t ?? ''}" data-tier data-model="${esc(model)}" data-url="${esc(b.url)}"> <span class="field-hint msub-hint">empty = unranked · equal numbers share</span></td>
+          <td class="col-sw"><label class="switch" title="${b.online ? '' : 'Offline — '}Served on this backend — hide it here">
+            <input type="checkbox" data-serve data-idx="${b.idx}" data-url="${esc(b.url)}" data-model="${esc(model)}" checked><span></span></label></td></tr>`;
+      }).join('');
+    }
+    return html;
+  }).join('');
+  setHTML(box, `<table class="table table-striped">${body}</table>`);
+}
+
+/** An alias entry as the editor and the chips see it: targets sorted by tier,
+ *  plus whether the stored value is still the flat `alias: model` form. */
+function aliasTargets(v) {
+  if (typeof v === 'string') return { flat: true, rows: [{ model: v, tier: 1 }] };
+  const rows = Object.entries(v || {}).map(([model, tier]) => ({ model, tier: +tier || 1 }));
+  rows.sort((a, b) => a.tier - b.tier || a.model.localeCompare(b.model));
+  return { flat: false, rows };
+}
+
+function renderAliasesTab(st) {
+  const aliases = S.settings?.fields.find(f => f.key === 'model_aliases')?.value || {};
+  const names = Object.keys(aliases).sort((a, b) => a.localeCompare(b));
+  const ff = S.settings?.fields.find(f => f.key === 'fallback_model');
+  const current = typeof ff?.value === 'string' ? ff.value : '';
+  const served = servedModelRows(st).map(([m]) => m);
+  const options = ['<option value="">Off</option>']
+    .concat([...new Set([...served, ...names])].sort((a, b) => a.localeCompare(b))
+      .map(m => `<option ${m === current ? 'selected' : ''}>${esc(m)}</option>`));
+  if (current && !served.includes(current) && !names.includes(current)) {
+    options.push(`<option selected>${esc(current)}</option>`);   // a name no longer served is still shown
+  }
+  const fallback = `<div class="Box bx-pad"><div class="fallback">
+    <b>Fallback model</b>
+    <select class="form-select" id="fallback-select">${options.join('')}</select>
+    <span class="field-hint mfallback-hint">Serve this when a request names a model nothing serves. A model or an alias. Empty: off.</span>
+  </div></div>`;
+  const table = `<div class="Box">
+    <div class="Box-header"><h2 style="margin:0">Aliases</h2><button class="btn btn-primary btn-sm" data-action="add-alias">+ Add alias</button></div>
+    <div class="tscroll">${names.length ? `<table class="table table-striped">
+      ${names.map(n => {
+        const { flat, rows } = aliasTargets(aliases[n]);
+        const chips = rows.map(r => `<span class="Label">${esc(r.model)} · #${r.tier}</span>`).join('');
+        return `<tr><td class="mono">${esc(n)}</td>
+          <td><span class="mcell">${chips}</span>${flat ? ' <span class="dim">from <code>model_aliases</code></span>' : ''}</td>
+          <td class="col-act"><span class="btn-group">
+            <button class="btn btn-sm" data-action="alias-edit" data-alias="${esc(n)}">Edit</button>
+            <button class="btn btn-sm btn-danger" data-action="alias-remove" data-alias="${esc(n)}">Remove</button></span></td></tr>`;
+      }).join('')}</table>` : '<div class="empty">No aliases yet.<br>An alias names a model, or a ranked set: the top-ranked target that can serve now answers.</div>'}</div></div>`;
+  setHTML($('#aliases-wrap'), fallback + table);
 }
 
 /** Config controls for a row: Load model… / Edit / Disable·Enable / Remove,
@@ -4791,7 +4954,6 @@ const FIELD_META = {
   max_queued_bytes: { label: 'Queue memory cap', unit: 'MiB', scale: 1 << 20, min: 1, help: 'Request bodies waiting in all queues together; past this, new requests get a 503.' },
   max_body_bytes: { label: 'Largest request body', unit: 'MiB', scale: 1 << 20, min: 1, help: 'Bigger requests get a 413.' },
   load_keep_alive: { label: 'Keep loaded models for', unit: 's', min: -1, help: 'Sent with model loads (Ollama); -1 keeps them loaded.' },
-  model_aliases: { label: 'Model aliases', kind: 'aliases', help: 'A request for the alias (any letter case) is served by the model.' },
   ip_identity: { label: 'Identify keyless tenants by IP', kind: 'bool', help: 'No key and no X-User-ID: queue as ip-&lt;address&gt;. Off: they share the "anonymous" queue.' },
   sticky_routing: { label: 'Keep a conversation on its backend', kind: 'select', options: [['off', 'Off'], ['header', 'Explicit session id only'], ['prompt', 'Session id or prompt'], ['identity', 'One backend per tenant']], help: 'Sending a turn to the backend that served the one before avoids re-reading the whole context. The remembered backend only has to be free-ish, never the emptiest.' },
   sticky_ttl: { label: 'Remember a conversation for', unit: 's', min: 1, help: 'Idle time after which a conversation may move to another backend.' },
@@ -4826,7 +4988,7 @@ const FIELD_META = {
 };
 const SET_GROUPS = [
   ['limits', 'Limits', 'Scheduling & limits', ['timeout', 'stuck_timeout', 'max_concurrent_per_backend', 'detect_backend_slots', 'max_queued_bytes', 'max_body_bytes', 'load_keep_alive']],
-  ['routing', 'Routing', 'Routing', ['model_aliases', 'ip_identity', 'label_autopin', 'sticky_routing', 'sticky_ttl', 'sticky_lag', 'sticky_max_entries', 'tenant_priority', 'allow_all_routes']],
+  ['routing', 'Routing', 'Routing', ['ip_identity', 'label_autopin', 'sticky_routing', 'sticky_ttl', 'sticky_lag', 'sticky_max_entries', 'tenant_priority', 'allow_all_routes']],
   ['security', 'Security', 'Security', ['@password', 'metrics_token']],
   ['audit', 'Audit', 'Security audit', ['audit_mode', 'audit_flag_threshold', 'audit_watch_floor', 'audit_tool_model', 'audit_tool_flag_threshold', 'audit_chain_turns', 'audit_scan_redacted', 'audit_backend', 'audit_guard_model', 'audit_extra_watch_hosts', '@auditstate']],
   ['review', 'Review', 'Conversation review', ['review_enabled', 'review_model', 'review_backend', 'review_quiet_secs', 'review_swap_idle_secs', 'review_timeout_secs', 'review_max_transcript_chars', 'review_max_message_chars', 'review_concurrency']],
@@ -4897,15 +5059,6 @@ function setControl(f) {
   if (m.kind === 'list') {
     const txt = Array.isArray(v) ? v.join(', ') : '';
     return `<input class="form-control" type="text" id="set-${f.key}" data-key="${f.key}" value="${esc(txt)}" placeholder="${esc(m.placeholder ?? '')}" autocomplete="off" spellcheck="false" ${dis} style="min-width:260px">`;
-  }
-  if (m.kind === 'aliases') {
-    const rows = Object.entries(v || {}).concat([['', '']]);
-    return `<div class="aliases">${rows.map(([a, t], i) => `<div class="alias-row">
-        <input class="form-control" data-alias="k" value="${esc(a)}" placeholder="${i === rows.length - 1 ? 'new alias' : ''}" aria-label="Alias" autocomplete="off" spellcheck="false" ${dis}>
-        <span class="dim">→</span>
-        <input class="form-control" data-alias="v" value="${esc(t)}" list="dl-set-models" placeholder="${i === rows.length - 1 ? 'model' : ''}" aria-label="Model" autocomplete="off" spellcheck="false" ${dis}>
-        ${a ? `<button type="button" class="btn btn-sm" data-action="alias-remove" data-alias-key="${esc(a)}" aria-label="Remove alias ${esc(a)}" ${dis}>${ico('x')}</button>` : '<span></span>'}
-      </div>`).join('')}</div>`;
   }
   const shown = v == null ? '' : (m.scale ? +(v / m.scale).toFixed(2) : v);
   return `<span class="num-in"><input class="form-control" type="number" id="set-${f.key}" data-key="${f.key}" value="${esc(shown)}" min="${m.min ?? ''}" step="any" ${dis}><span class="dim">${m.unit}</span></span>`;
@@ -5026,19 +5179,8 @@ async function saveSettings() {
   }
 }
 
-function readAliases() {
-  const out = {};
-  for (const row of $$('#set-form .alias-row')) {
-    const k = $('[data-alias="k"]', row).value.trim();
-    const v = $('[data-alias="v"]', row).value.trim();
-    if (k && v) out[k] = v;
-  }
-  return out;
-}
-
 function onSettingsInput(e) {
   const el = e.target;
-  if (el.dataset.alias) { setDraft('model_aliases', readAliases()); return; }
   const key = el.dataset.key;
   const f = key && setField(key);
   if (!f) return;
@@ -5084,6 +5226,49 @@ async function backendDialog(existing) {
   else if (fd.get('clear_token')) body.token = null;
   settingsChanged(await act(existing ? 'PUT' : 'POST', 'settings/backends', body,
     existing ? 'Backend saved' : `Backend ${body.name || body.url} added; probing it`));
+}
+
+/** One editor row in the alias dialog: a model select and its priority. */
+function aliasRowHtml(models, model, tier) {
+  return `<div class="arow">
+    <select class="form-select" name="model">${models.map(m => `<option ${m === model ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select>
+    <input class="form-control" name="tier" type="number" min="1" max="9" value="${esc(tier)}">
+    <button type="button" class="linkbtn" data-action="alias-del-row" aria-label="remove">×</button></div>`;
+}
+
+/** The alias editor: a name plus ranked targets. Save always writes the ranked
+ *  map form into settings.model_aliases (the full merged map, so the other
+ *  aliases are untouched); a flat alias loads as one target at tier 1. */
+async function aliasDialog(existing) {
+  const dlg = $('#dlg-alias');
+  const form = $('form', dlg);
+  form.reset();
+  $('[data-title]', dlg).textContent = existing ? `Edit ${existing}` : 'Add alias';
+  const aliases = S.settings?.fields.find(f => f.key === 'model_aliases')?.value || {};
+  const models = [...new Set((S.state?.backends || []).flatMap(b => b.models_available))].sort();
+  if (!models.length) models.push('');
+  const rows = $('[data-rows]', dlg);
+  const cur = existing ? aliasTargets(aliases[existing]) : null;
+  form.name.value = existing || '';
+  setHTML(rows, cur && cur.rows.length
+    ? cur.rows.map(r => aliasRowHtml(models, r.model, r.tier)).join('')
+    : aliasRowHtml(models, models[0], 1));
+  // The target rows are built after the dialog opens, and `ask()` snapshots the
+  // form before that — read the live fields after the dialog closes instead.
+  if (!await ask(dlg)) return;
+  const name = form.name.value.trim();
+  if (!name) { toast('The alias needs a name', false); return; }
+  const map = {};
+  for (const row of $$('.arow', rows)) {
+    const m = $('select', row).value.trim();
+    if (!m) continue;
+    map[m] = Math.min(9, Math.max(1, Math.round(+$('input[name="tier"]', row).value || 1)));
+  }
+  if (!Object.keys(map).length) { toast('Add at least one model', false); return; }
+  if (existing && existing !== name) delete aliases[existing];
+  aliases[name] = map;
+  settingsChanged(await act('PUT', 'settings', { set: { model_aliases: aliases } },
+    existing ? `Alias ${name} saved` : `Alias ${name} added`));
 }
 
 async function testBackend() {
@@ -5325,13 +5510,6 @@ const actions = {
     else S.draft.set(f.key, null);
     renderSettingsForm();
   },
-  'alias-remove': el => {
-    const f = setField('model_aliases');
-    const next = { ...draftValue(f) };
-    delete next[el.dataset.aliasKey];
-    setDraft('model_aliases', next);
-    renderSettingsForm();
-  },
   'token-generate': () => { S.revealToken = newToken(); setDraft('metrics_token', S.revealToken); renderSettingsForm(); },
   'token-clear': () => { S.revealToken = null; setDraft('metrics_token', ''); renderSettingsForm(); },
   'copy-token': () => copyText(S.revealToken),
@@ -5355,6 +5533,22 @@ const actions = {
     const u = el.dataset.url;
     S.showAll.has(u) ? S.showAll.delete(u) : S.showAll.add(u);
     render();
+  },
+  'toggle-model': el => {
+    const m = el.dataset.model;
+    S.openModels.has(m) ? S.openModels.delete(m) : S.openModels.add(m);
+    render();
+  },
+  // Aliases tab: one editor for both forms, Remove deletes the key and writes
+  // the rest of the map back through the settings store.
+  'add-alias': () => aliasDialog(null),
+  'alias-edit': el => aliasDialog(el.dataset.alias),
+  'alias-remove': async el => {
+    const name = el.dataset.alias;
+    if (!await confirmDlg(`Remove alias ${esc(name)}?`, 'Requests naming it are served by a model of that name, or fail when none matches.', 'Remove')) return;
+    const aliases = { ...(S.settings?.fields.find(f => f.key === 'model_aliases')?.value || {}) };
+    delete aliases[name];
+    settingsChanged(await act('PUT', 'settings', { set: { model_aliases: aliases } }, `Alias ${name} removed`));
   },
   'model': el => {
     const { op, idx, model } = el.dataset;
@@ -5762,6 +5956,104 @@ $('#backends').addEventListener('change', async e => {
     if (!r) redraw();
   } else redraw();   // nothing to remove (a glob hides the row): redraw from state
 });
+// The Models tab's tab strip: the choice persists per browser, like the other
+// view choices; the hash carries it for a shared link (route() reads it back).
+$('#models-tabs').addEventListener('change', e => {
+  const r = e.target.closest('input');
+  if (!r) return;
+  S.modelsTab = r.value;
+  try { localStorage.setItem('omq.modelsTab', r.value); } catch { /* storage blocked */ }
+  if (location.hash.slice(1).split('/')[0] === 'models') location.hash = `models/${r.value}`;
+  render();
+});
+// A Models-tab row's global switch: serve or hide the model on every backend
+// (`models/toggle`); the optimistic box returns to what the policy says when
+// the write fails or a glob rule outvotes it.
+$('#models-list').addEventListener('change', async e => {
+  const gs = e.target.closest('input[data-gserve]');
+  if (gs) {
+    const model = gs.dataset.model;
+    const on = gs.checked;
+    const redraw = () => { $('#models-list')._html = null; render(); };
+    const r = await act('POST', 'models/toggle', { model, served: on },
+      on ? `${model} served everywhere again` : `${model} hidden on every backend`);
+    if (!r) { gs.checked = !on; redraw(); }
+    return;
+  }
+  // A sub-row switch hides the model on that backend alone — the exact-name
+  // scoped rule idiom of the Backends tab's list.
+  const cb = e.target.closest('input[data-serve]');
+  if (cb) {
+    const { url, model } = cb.dataset;
+    const redraw = () => { $('#models-list')._html = null; render(); };
+    if (!cb.checked) {
+      const r = await act('POST', 'models/rules', { pattern: model, action: 'hide', backends: [url] },
+        `${model} hidden on ${bkName(url)}`);
+      if (!r) redraw();
+      return;
+    }
+    const same = r => r.action === 'hide' && r.pattern.toLowerCase() === model.toLowerCase()
+      && r.backends.length === 1 && r.backends[0] === url;
+    const rule = (S.modelPolicy?.rules || []).find(same);
+    if (rule) {
+      const r = await act('DELETE', `models/rules/${encodeURIComponent(rule.id)}`, undefined, `${model} served on ${bkName(url)}`);
+      if (!r) redraw();
+    } else redraw();
+    return;
+  }
+  // A tier input: the next request sees the new priority; empty clears it.
+  const ti = e.target.closest('input[data-tier]');
+  if (ti) {
+    const { model, url } = ti.dataset;
+    let v = ti.value.trim();
+    if (v === '') v = null;
+    else v = Math.min(9, Math.max(1, Math.round(+v) || 1));
+    const before = storedTier(model, url);
+    await act('PUT', 'models/priority', { model, backend: url, priority: v },
+      v === null ? `${model} unranked on ${bkName(url)}` : `${model} is tier ${v} on ${bkName(url)}`);
+    // Back to what the store says (a failed write included), then the chip
+    // beside it follows; the row's other inputs are left alone.
+    const now = storedTier(model, url);
+    ti.value = now ?? '';
+    if (now !== before) repaintChip(model, url);
+  }
+});
+// The Fallback select writes the one setting through the same settings path
+// the Settings page uses; the answer carries the fresh fields back.
+$('#aliases-wrap').addEventListener('change', async e => {
+  const sel = e.target.closest('#fallback-select');
+  if (!sel) return;
+  const was = sel.value;
+  try {
+    settingsChanged(await api('PUT', 'settings', { set: { fallback_model: sel.value } }));
+    toast(sel.value ? `Fallback: ${sel.value}` : 'Fallback off');
+  } catch (err) {
+    sel.value = was;
+    toast(err.message, false);
+    return;
+  }
+  await poll();
+});
+// The alias dialog: '+ Add model' clones the last row's shape; × removes one,
+// always leaving a row to fill in.
+$('#dlg-alias').addEventListener('click', e => {
+  const dlg = $('#dlg-alias');
+  if (e.target.closest('[data-action="alias-add-row"]')) {
+    const rows = $('[data-rows]', dlg);
+    const last = $('.arow', rows);
+    const el = document.createElement('div');
+    el.innerHTML = aliasRowHtml(
+      $$('select option', last).map(o => o.value).filter(Boolean),
+      $('select', last).value, $('input[name="tier"]', last).value || 1);
+    rows.appendChild(el.firstElementChild);
+    return;
+  }
+  const del = e.target.closest('[data-action="alias-del-row"]');
+  if (del) {
+    const rows = $('[data-rows]', dlg);
+    if ($$('.arow', rows).length > 1) del.closest('.arow').remove();
+  }
+});
 // '+ Add rule' in the policy dialog stacks the rule form on top of it.
 $('#policy-add').addEventListener('click', () => addRuleDialog());
 
@@ -5777,6 +6069,15 @@ function route() {
     S.setTab = SET_GROUPS.some(g => g[0] === slug) ? slug : SET_GROUPS[0][0];
     S.formShown = false;  // a deep link draws that tab, even from Settings itself
   }
+  // `#models/<tab>` deep-links a Models page tab, and the choice survives the
+  // visit in storage like the other view choices.
+  if (page.startsWith('models/')) {
+    const slug = page.slice(7);
+    if (slug === 'backends' || slug === 'models' || slug === 'aliases') {
+      S.modelsTab = slug;
+      try { localStorage.setItem('omq.modelsTab', slug); } catch { /* storage blocked */ }
+    }
+  }
   // `#reviews/<id>` opens straight into that review's detail — how an Overview
   // review pill or row arrives. A bare `#reviews` is the list, Back included.
   if (page.startsWith('reviews/')) {
@@ -5787,7 +6088,7 @@ function route() {
   }
   page = page.split('/')[0];
   if (page === 'clients' || page === 'users') page = 'tenants';  // #clients and Users both open the Tenants page
-  if (page === 'models') page = 'backends';  // Models merged into Backends
+  if (page === 'backends') page = 'models';  // the Backends page became the Models page; old bookmarks land here
   if (page === 'blocked') page = 'tenants';  // Blocked merged into Tenants as a section
   // A pasted or edited `#<page>?…` address is a log to open, once the page's own
   // data has arrived (maybeOpenDeepLink runs at the end of every poll).

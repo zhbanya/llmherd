@@ -18,7 +18,7 @@
     <nav>
       <a href="#overview" data-page="overview" aria-label="Overview" title="Overview"><span class="octi-ph nav-ico" data-i="dashboard"></span><span class="lbl">Overview</span></a>
       <a href="#usage" data-page="usage" aria-label="Usage" title="Usage"><span class="octi-ph nav-ico" data-i="graph"></span><span class="lbl">Usage</span></a>
-      <a href="#backends" data-page="backends" aria-label="Backends" title="Backends"><span class="octi-ph nav-ico" data-i="server"></span><span class="lbl">Backends</span></a>
+      <a href="#models" data-page="models" aria-label="Models" title="Models"><span class="octi-ph nav-ico" data-i="server"></span><span class="lbl">Models</span></a>
       <a href="#tenants" data-page="tenants" aria-label="Tenants" title="Tenants"><span class="octi-ph nav-ico" data-i="key"></span><span class="lbl">Tenants</span><span class="Counter" id="nav-tenants"></span></a>
       <a href="#logs" data-page="logs" aria-label="Logs" title="Logs"><span class="octi-ph nav-ico" data-i="log"></span><span class="lbl">Logs</span><span class="Counter" id="nav-logs"></span></a>
       <a href="#reviews" data-page="reviews" aria-label="Reviews" title="Reviews"><span class="octi-ph nav-ico" data-i="code-review"></span><span class="lbl">Reviews</span><span class="Counter" id="nav-reviews"></span></a>
@@ -63,7 +63,7 @@
           </span>
         </div>
         <div id="ov-now"></div></div>
-      <div class="Box bx-pad"><div class="Box-header"><h2>Backends</h2><a href="#backends" class="more">Manage <span class="octi-ph" data-i="chevron-right"></span></a></div><div class="tscroll" id="ov-backends"></div></div>
+      <div class="Box bx-pad"><div class="Box-header"><h2>Backends</h2><a href="#models" class="more">Manage <span class="octi-ph" data-i="chevron-right"></span></a></div><div class="tscroll" id="ov-backends"></div></div>
       <div class="Box bx-pad"><div class="Box-header"><h2>Tenants</h2><a href="#tenants" class="more">All tenants <span class="octi-ph" data-i="chevron-right"></span></a></div><div class="tscroll" id="ov-tenants"></div></div>
     </section>
 
@@ -102,15 +102,22 @@
       </div>
     </section>
 
-    <section class="page" id="page-backends">
+    <section class="page" id="page-models">
       <div class="page-h">
-        <h1>Backends</h1>
+        <h1>Models</h1>
         <div class="page-tools">
-          <button class="btn" data-action="policy" title="How the proxy picks the models it serves">Model policy <span class="Counter" id="policy-count" hidden></span></button>
+          <div class="seg set-tabs" id="models-tabs" role="tablist" aria-label="Models page view">
+            <label><input type="radio" name="models-tab" value="backends" checked><span>Backends</span></label>
+            <label><input type="radio" name="models-tab" value="models"><span>Models</span></label>
+            <label><input type="radio" name="models-tab" value="aliases"><span>Aliases</span></label>
+          </div>
+          <button class="btn" id="models-policy-btn" data-action="policy" title="How the proxy picks the models it serves">Model policy <span class="Counter" id="policy-count" hidden></span></button>
           <button class="btn btn-primary" data-action="add-backend" id="bk-add-backend" hidden>+ Add backend</button>
         </div>
       </div>
       <div class="Box" id="backends"></div>
+      <div class="Box" id="models-list"></div>
+      <div id="aliases-wrap"></div>
     </section>
 
     <section class="page" id="page-tenants">
@@ -204,7 +211,7 @@
       </div>
       <p class="hint">Changes are saved into <code>appconf.yaml</code> itself; the previous version is kept as <code>appconf.yaml.bak</code> for “Undo last save”. Saving rewrites the file, so its comments do not survive it.
         Most apply at once; the ones marked <span class="Label Label--attention">restart</span> wait for a restart.
-        Backends are managed on the <a href="#backends">Backends page</a>.</p>
+        Backends are managed on the <a href="#models">Models page</a>.</p>
       <div id="set-banner"></div>
       <div id="set-form"></div>
       <p class="hint" id="set-version"></p>
@@ -452,6 +459,17 @@
       setting, not by this one.</p>
     <div class="test-row"><button type="button" class="btn btn-sm" data-action="test-backend">Test connection</button><span class="test-result" data-test></span></div>
     <div class="dlg-actions"><button value="cancel" class="btn" formnovalidate>Cancel</button><button value="ok" class="btn btn-primary" data-submit>Add backend</button></div>
+  </form>
+</dialog>
+
+<dialog id="dlg-alias">
+  <form method="dialog" data-form="alias">
+    <h3 data-title>Add alias</h3>
+    <label>Alias name <input class="form-control" name="name" required maxlength="120" placeholder="e.g. code" autocomplete="off" spellcheck="false"></label>
+    <p style="margin:14px 0 4px"><b>Serves</b> <span class="dim">— priority 1 first; equal numbers share</span></p>
+    <div data-rows></div>
+    <button type="button" class="linkbtn" data-action="alias-add-row">+ Add model</button>
+    <div class="dlg-actions"><button value="cancel" class="btn" formnovalidate>Cancel</button><button value="ok" class="btn btn-primary" data-submit>Save</button></div>
   </form>
 </dialog>
 

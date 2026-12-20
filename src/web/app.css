@@ -693,6 +693,29 @@ pre.content {
 .chip.off { text-decoration: line-through; color: var(--bad); background: var(--bad-soft); border-color: transparent; }
 /* The Logs, Reviews and Usage scope chips all open the Filters dialog. */
 #log-scope, #rv-scope { cursor: pointer; }
+/* --- Models page: the Models and Aliases tabs. Chips wrap in their cell so a
+   model with many backends (or an alias with many targets) never pushes the
+   table sideways on a phone. */
+.mcell { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+/* The Models tab's switch column stays narrow and right-set; the Aliases tab's
+   action column keeps its buttons on one line. */
+.col-sw { width: 48px; text-align: right; }
+.col-act { text-align: right; white-space: nowrap; }
+.prio { width: 64px; flex: 0 0 auto; }
+td.msub { padding-left: 30px; }
+.msub .bk-addr { margin-left: 0; margin-right: 8px; }
+.msub-hint.field-hint { display: inline; margin: 0 0 0 8px; }
+.fallback { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.fallback .form-select { width: 260px; max-width: 100%; }
+.mfallback-hint.field-hint { margin: 0; }
+/* The alias editor's target rows: select takes the line, the tier stays narrow. */
+#dlg-alias .arow { display: flex; gap: 10px; align-items: center; margin-bottom: 8px; }
+#dlg-alias .arow select { flex: 1; min-width: 0; }
+#dlg-alias .arow input { width: 70px; flex: 0 0 auto; }
+@media (max-width: 720px) {
+  .prio { width: 56px; }
+  .fallback .form-select { width: 100%; }
+}
 /* The scope chip on the Logs toolbar: it is only ever drawn while the Filters
    scope is doing something, so it wears the same accent as the button that set
    it rather than the grey of an ordinary chip. */

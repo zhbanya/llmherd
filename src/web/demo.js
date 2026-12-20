@@ -373,6 +373,11 @@
       { id: 'm3', pattern: 'smollm*', action: 'hide', backends: [], from_toggle: false },
       { id: 'm4', pattern: 'Qwen3.8-27B', action: 'hide', backends: ['http://gpu-box.lan:11434'], from_toggle: false },
     ],
+    // listed model -> backend url -> tier (mirrors the model store's `priorities`).
+    priorities: {
+      'Qwen3.8-27B': { 'http://192.168.255.224:8000': 2, 'http://gpu-box.lan:11434': 3 },
+      'llama3.3:70b': { 'http://gpu-box.lan:11434': 1 },
+    },
   };
   let ruleSeq = 10;
   const glob = p => new RegExp('^' + p.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$', 'i');
@@ -381,6 +386,7 @@
     && (policy.mode === 'deny' || policy.rules.some(r => r.action === 'allow' && hits(r, m, url)));
   const policyView = () => ({
     mode: policy.mode,
+    priorities: policy.priorities,
     rules: policy.rules.map(r => ({
       ...r,
       matches: new Set(backends.flatMap(b => b.models_available.filter(m => hits(r, m, b.url)).map(m => m.toLowerCase()))).size,
@@ -808,7 +814,7 @@ Success — the fix is right and verified; two small inefficiencies.`;
       F('timeout', 900, 'file'), F('stuck_timeout', 60, 'file'), F('max_concurrent_per_backend', 1, 'file'),
       F('detect_backend_slots', true, 'default'), F('max_queued_bytes', 512 * MiB, 'default'),
       F('max_body_bytes', 64 * MiB, 'default', false), F('load_keep_alive', 86400, 'default'),
-      F('model_aliases', { 'codex-auto-review': 'Qwen3.8-Flash-Next' }, 'file'), F('ip_identity', true, 'default'),
+      F('model_aliases', { 'codex-auto-review': 'Qwen3.8-Flash-Next', code: { 'Qwen3.8-27B': 1, 'gemma3:27b': 2 } }, 'file'), F('fallback_model', '', 'default'), F('ip_identity', true, 'default'),
       F('label_autopin', false, 'default'),
       F('sticky_routing', 'prompt', 'default'), F('sticky_ttl', 1800, 'default'), F('sticky_lag', 0, 'default'),
       F('sticky_max_entries', 10000, 'default'), F('tenant_priority', 'global', 'default'),
@@ -1214,6 +1220,11 @@ Success — the fix is right and verified; two small inefficiencies.`;
       }
       if (method === 'DELETE' && seg[0] === 'models' && seg[1] === 'rules') {
         policy.rules = policy.rules.filter(r => r.id !== seg[2]);
+        return delay({});
+      }
+      if (method === 'PUT' && p === 'models/priority') {
+        if (body.priority === null) { if (policy.priorities[body.model]) delete policy.priorities[body.model][body.backend]; }
+        else (policy.priorities[body.model] = policy.priorities[body.model] || {})[body.backend] = body.priority;
         return delay({});
       }
       if (method === 'POST' && p === 'models/toggle') {
