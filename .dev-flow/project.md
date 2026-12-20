@@ -84,9 +84,11 @@ healthWait = 0
 ```flow-check health
 cargo build --release -q || exit 1
 cfg="$(git rev-parse --path-format=absolute --git-common-dir)/../config/appconf.yaml"
-target/release/llmherd --no-tui -c "$cfg" --port 8099 >/tmp/devflow-health.log 2>&1 & pid=$!
-for i in $(seq 1 15); do curl -fs http://127.0.0.1:8099/health >/dev/null && break; sleep 1; done
-curl -fs http://127.0.0.1:8099/health; rc=$?
+port=""; for p in $(seq 8100 8199); do ss -ltn | grep -q ":$p " || { port=$p; break; }; done
+[ -n "$port" ] || { echo "no free port in 8100-8199"; exit 1; }
+target/release/llmherd --no-tui -c "$cfg" --port "$port" >/tmp/devflow-health.log 2>&1 & pid=$!
+for i in $(seq 1 15); do curl -fs "http://127.0.0.1:$port/health" >/dev/null && break; sleep 1; done
+curl -fs "http://127.0.0.1:$port/health"; rc=$?
 kill $pid 2>/dev/null; for i in 1 2 3 4 5; do kill -0 $pid 2>/dev/null || break; sleep 1; done
 kill -9 $pid 2>/dev/null; wait $pid 2>/dev/null
 exit $rc
@@ -94,31 +96,58 @@ exit $rc
 
 The health probe builds first (`flow check` runs no build, and a fresh worktree has no binary), reads the
 main checkout's untracked `config/` through `git rev-parse --git-common-dir` (worktrees carry no config),
-waits up to 15 s for readiness, and stops its instance with TERM, then KILL — a bare `kill` once left a
-zombie holding :8099 that answered a later probe for the wrong build. It retries itself, hence
-`healthWait = 0`.
+picks a free port ≥ 8100 at run time (fixed ports on this host get squatted by other projects and by
+stale deleted-exe instances), waits up to 15 s for readiness, and stops its instance with TERM, then
+KILL — a bare `kill` once left a zombie holding its probe port that answered a later probe for the
+wrong build. It retries itself, hence `healthWait = 0`.
 
 The repo is not rustfmt-clean under the pinned toolchain (a `cargo fmt` drive-by reformats ~17 files):
 hand-format new code to the surrounding style and never run a `cargo fmt` sweep inside a feature flow.
 
+Host toolchain: rustup lives in `~/.cargo`; every cargo call needs `export PATH=$HOME/.cargo/bin:$PATH`.
+`rust-analyzer` is installed there — keep it on PATH or every Rust write comes back unconfirmed;
+`marksman` is not installed, so markdown writes never confirm. An "unconfirmed — no primary language
+server" write result means nothing type-checked that file; it is not an advisory hint. Only
+`cargo clippy --all-targets` + `cargo test` (and `node --check` for the web JS) judge edits — run them
+before believing a change.
+
+`flow check` cost: every check runs the full clippy + `cargo test` + release build even when only web
+assets or docs changed, and a fresh worktree pays a cold build (up to ~12 min) inside its first check.
+Expect it; a slow first check is not a regression.
+
+Shell and git discipline:
+- `pkill -f <pattern>` matches the calling shell's own command line and kills it (exit 143, no output).
+  Use a bracket pattern (`pkill -f '[l]lmherd'`) or `fuser -k <port>/tcp`.
+- Never `git stash` inside a flow: the stash list is shared by every worktree, and another flow's worker
+  can pop your stale stash and silently revert its own edits.
+- Do not blanket-disable hooks (`--no-verify`): the repo's only hook blocks direct master commits, which
+  a worktree branch passes anyway.
+- A `cargo test <name>` filter that matches no test still exits green ("running 0 tests"). When
+  spot-checking one test, pass `--lib` and read the pass count, never the exit code.
+
 - [ ] (ui) visual pass in light **and** dark at 390px and 1280px: no overflows, no stray scrollbars, legible contrast
 - [ ] app runs locally against real backends (not `?demo`); primary views walked with live data
-- [ ] test instance on :8081 killed before `flow finish` — `pgrep -a llmherd` is empty
+- [ ] test instances killed before `flow finish` — `pgrep -a llmherd` is empty (walk ports are picked at run time)
 
-Visual-pass recipe (headless shell): screenshotting the *served* app crashes the shell
-(zygote socket errors) — render the static bundle instead: `file://<worktree>/src/web/index.html?demo`.
-Seed UI state (List/Details, Active/All) via `localStorage` on a `--user-data-dir` profile
-(open a tiny `localStorage.setItem('omq.reqView','details');…` page once, then the demo).
-Dark mode: copy `app.css` and rewrite `prefers-color-scheme: dark` to `min-width: 0` —
-`--force-dark-mode` does nothing on a page that supports dark itself.
-Never rewrite to `all`: `@media (all)` is an unknown media feature, the block is dropped, and the dark
-shots come out byte-identical to light. Prove the emulation took before trusting a shot — `--dump-dom` a
-page that prints `getComputedStyle(document.documentElement).getPropertyValue('--bg')` (the dark block
-sets it): `#0f1218` with `color-scheme: dark` is dark, `#f4f5f7`/`light` means the block never matched.
+Visual-pass recipe: use the installed python playwright (`python3 -c "import playwright"` works;
+chromium lives in `~/.cache/ms-playwright/chromium-1208`) — do not hand-roll headless-shell/CDP scripts
+and do not glob for `chrome-headless_shell` builds: the globs pick the wrong build and hand-rolled
+drivers time out. Screenshotting the *served* app still crashes the shell (zygote socket errors) —
+render the static bundle instead: `file://<worktree>/src/web/index.html?demo`.
+Seed UI state (List/Details, Active/All) via `localStorage` on a fresh `--user-data-dir` profile per
+state (open a tiny `localStorage.setItem('omq.reqView','details');…` page once, then the demo).
+Dark mode (post-Primer): colours flip through `data-color-mode` and `light-dark()`. The pre-Primer
+recipe — copy `app.css`, rewrite `prefers-color-scheme: dark` to `min-width: 0` — no longer matches
+anything, and `--force-dark-mode` does nothing. Flip `document.documentElement.dataset.colorMode =
+'dark'` (or the blink dark emulation) and prove it by reading `--bgColor-default` / `color-scheme`,
+never the old `--bg #0f1218` proof.
+Stable shots: under `--virtual-time-budget` a live page is a frame lottery — serialize the live DOM
+and screenshot that frozen copy instead of the live page.
 
 Automated UI pass (`tests/web/demo_check.driver.js`): the repo's only scripted UI assertion harness, and
 nothing runs it by itself — `cargo test` never loads it. Copy `src/web/{index.html,app.css,app.js,demo.js,
-login.js}` to a scratch dir, splice the driver's body into the copied `index.html` as a `<script>` before
+login.js,vendor/}` to a scratch dir — `vendor/` (icons.js, primer.css) is not optional: without it the
+copied app dies at boot. Splice the driver's body into the copied `index.html` as a `<script>` before
 `</body>`, then run it and grep the console: `<headless-shell> --no-sandbox --disable-gpu
 --enable-logging=stderr --virtual-time-budget=10000 --window-size=1280,800 --screenshot=out.png
 "file://<copy>/index.html?demo=1" 2>&1 | grep ASSERT`. `--enable-logging=stderr` is what surfaces the
@@ -128,6 +157,11 @@ stamps) and must open a turn that has stored text — a redacted turn legitimate
 so the body-scrollable check goes silently wrong once the demo carries a redacted turn first; the driver
 skips rows marked `redacted` for exactly that reason. The shell's screenshot can still capture a stale frame
 of the modal; the assertions are trustworthy, the PNG is a coin-flip.
+Timing and reload rules: demo fixtures land at random latency, so an assert that fires at a fixed
+millisecond flakes — poll for the expected state (retry with a deadline) inside the driver. A driver
+spliced into the page is carried across a reload and double-fires its asserts (strip it before
+reloading), and a driver that reloads the page loops forever under `--virtual-time-budget` — split it
+into two runs sharing one `--user-data-dir` profile.
 Gotchas: each shot starts at the page top-left (no scroll) — for a lower region hide what is
 above with an inline `<style>`; a `--user-data-dir` profile persists between shots, so use a
 fresh one per intended UI state; for a transient edit state (e.g. the inline key-label editor)
@@ -137,20 +171,21 @@ single component, render a static strip (tiny HTML linking `app.css`, just the m
 of the whole demo app; embed mockups in plan.md only as `![alt](mockups/x.png)` and re-verify
 every tag resolves to a file before Approve?.
 
-Live-walk recipe (test instance): `8081` is the test-instance port — the dev build being
-verified must be the one answering there (`--port 8081 --host 0.0.0.0`); `8099` is only the
-`flow-check health` probe's ephemeral port. `docker-compose.yml` also maps `8081:11435`, so the
-production container and a dev walk contend for the same port: before starting, check
-`ss -ltnp | grep :8081` / `pgrep -a llmherd`, and re-check if the UI shows stale behaviour —
+Live-walk recipe (test instance): the walk instance is LAN-bound and signed-in — `--host 0.0.0.0` and
+`LLMHERD_UI_PASSWORD=password1234` (this is a test instance; the operator opens it from the LAN).
+Without a dashboard password the web UI does not start at all and every `/ui/*` route answers a bare
+404 (not 403) — that reads like a routing bug but is a config gap; if `/ui` 404s, grep the instance
+log for `Web UI disabled` first. Pick the walk port at run time — do not hard-code 8081/8092/8099, they
+are contested on this host by other projects and by stale instances; scan `ss -ltn` from ≥ 8100
+(docker-compose also maps 8081:11435, so 8081 is production's anyway). Before starting, check
+`ss -ltnp` / `pgrep -a llmherd`, and re-check if the UI shows stale behaviour —
 a proxy left running pins the port after its worktree is rebuilt or deleted
-(`exe -> …/llmherd (deleted)`) and silently serves the wrong build. With two flows live in parallel,
-:8081 may be held by the *other* flow's worktree binary — then walk on another free port
-(`--port 8092`) and kill yours before finish. Start it only after
+(`exe -> …/llmherd (deleted)`) and silently serves the wrong build. Start it only after
 implementation completes, kill it before `flow finish`. Run the worktree binary against the
-repo's own config by absolute path: `-c "$(git rev-parse --path-format=absolute --git-common-dir)/../config/appconf.yaml"` — real
-backends, real credentials, sign-in-able with the operator's saved login; no config copy, no
-test password, no `.dev-flow/<slug>/live/` dir (retired). `config/` is untracked, so worktrees
-carry no config of their own — the `flow-check health` probe resolves it the same way.
+repo's own config by absolute path: `-c "$(git rev-parse --path-format=absolute --git-common-dir)/../config/appconf.yaml"` —
+`config/` is untracked, so worktrees carry no config of their own, and the file may hold real backends
+but no tenants and no dashboard password; the env password above is what brings the UI up. The
+`flow-check health` probe resolves the config the same way and picks its own free port.
 
 **Log placement (since v0.23.1):** `request_log_path` resolves from the folder holding
 appconf.yaml, so a local run starts from anywhere — including the main folder, as plain
@@ -164,6 +199,19 @@ is moved. Confirm with `GET /ui/api/capture` that capture runs and where it writ
 Gotchas: never run container and native simultaneously (shared rotation chain; port 11435
 collides anyway); `config/`, `logs/`, `logs*/` and `llmherd-requests.jsonl` are gitignored —
 never commit runtime log state.
+
+Review and rebase discipline: rebase onto `origin/master` early in implement and again after each
+parallel flow merges — a late `flow verify` auto-rebase rewrites the review head and re-arms the whole
+review. Batch review fixes into one commit *before* recording the review: any code commit after
+`flow review done` invalidates it and forces a whole new review round (only plan/docs edits stay free).
+If a finding is fixed inline after the review, the `flow review done` note must name the head the
+reviewer actually saw — never claim coverage of commits nobody reviewed; re-run the reviewer when the
+fixes are non-trivial.
+
+Primer pin (`tools/vendor_primer.sh`): `@primer/css` 19.8.2 + `@primer/primitives` 8.2.3 are pinned
+on purpose — v22's compiled bundle drops the legacy component classes this UI uses. Never bump blind;
+the script should fail when a class it must provide is missing from the bundle (script hardening is a
+code follow-up).
 
 Persist as you go: draft findings, calibration constants and mid-stage decisions into
 `plan/plan.md` (or a scratch file under the feature dir) as they happen, not only at stage
