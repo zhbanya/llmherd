@@ -226,8 +226,14 @@ versionTag = v{version}
 
 Semver: minor for user-facing features, patch for chores/fixes. The version-bump commit must
 include the refreshed `Cargo.lock` — a release commit that leaves the lock stale is incomplete.
-The changelog has no `## Unreleased` section, so every release is versioned; a `--no-version` flow
-needs that heading added first.
+`CHANGELOG.md` on master carries a `## Unreleased` heading: a merge-unreleased flow (`--no-version`,
+any fold flow) adds its entry under `Unreleased` and bumps nothing — do not offer a version bump for
+a docs-only capture, and never fold another flow's `Unreleased` entries into your release to get past
+the gate.
+
+Before Release?, catch up with master: `git merge origin/master` and resolve the release-file
+collisions (`Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`) keeping this branch's own bump — parallel
+flows landing first otherwise die at squash-merge on exactly those files.
 
 ## release
 
@@ -250,7 +256,11 @@ before tagging, wait for the `test` run on the merge commit and require green:
 `concl=$(gh run list --workflow=test --branch master --commit "$(git rev-parse origin/master)" --json conclusion -q '.[0].conclusion // "no run"'); [ "$concl" = success ] || { echo "test workflow on the merge commit: $concl"; exit 1; }`
 A red or missing run means fix-forward with a new PR (or abort the tag), never tag anyway.
 
-- [ ] `test` workflow green on the merge commit before the tag (`gh run list --workflow=test --branch master --commit <merge-sha>`)
+- [ ] `test` workflow green on the merge commit before the tag — only when this release cuts a tag;
+      a merge-unreleased (no-tag) release skips this item. Use the full 40-char SHA:
+      `gh run list --workflow=test --branch master --commit "$(git rev-parse origin/master)" --json conclusion -q '.[0].conclusion // "no run"'`
+      — an abbreviated SHA silently answers `[]`. An empty list means "not started yet, or wrong SHA
+      form": wait in a bounded loop, never an unbounded one.
 
 Release images are published to GHCR (`ghcr.io/dmarchevsky/llmherd`) by the tag-triggered
 workflow; `release-done`'s artifact probe is the proof — never claim "published" before it
