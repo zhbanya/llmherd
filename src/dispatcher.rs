@@ -884,8 +884,9 @@ pub struct AppState {
     /// Use the slot count a backend reports as its capacity
     /// (`settings.detect_backend_slots`, default on).
     pub detect_slots: std::sync::atomic::AtomicBool,
-    /// Model aliases, keyed by lowercase alias (`settings.model_aliases`).
-    pub model_aliases: Mutex<HashMap<String, String>>,
+    /// Model aliases, keyed by lowercase alias (`settings.model_aliases`); each
+    /// value is the alias's targets ordered by tier.
+    pub model_aliases: Mutex<HashMap<String, Vec<(String, u8)>>>,
     /// Keyless requests without `X-User-ID` queue as `ip-<address>`
     /// (`settings.ip_identity`, default on).
     pub ip_identity: std::sync::atomic::AtomicBool,
@@ -2824,32 +2825,70 @@ impl AppState {
         (self.backend_capacity(b).0 as usize).saturating_sub(b.active_requests)
     }
 
-    /// Replace the model aliases (keys matched case-insensitively).
-    pub fn set_model_aliases(&self, aliases: Option<&std::collections::BTreeMap<String, String>>) {
+    /// Replace the model aliases (keys matched case-insensitively). A value is
+    /// stored as its targets ordered by tier: a flat alias is one tier-1 target.
+    pub fn set_model_aliases(
+        &self,
+        aliases: Option<&std::collections::BTreeMap<String, crate::config::AliasTargets>>,
+    ) {
         *self.model_aliases.lock_or_recover() = aliases
             .map(|a| {
                 a.iter()
-                    .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string()))
+                    .map(|(k, v)| (k.trim().to_lowercase(), v.targets()))
                     .filter(|(k, v)| !k.is_empty() && !v.is_empty())
                     .collect()
             })
             .unwrap_or_default();
     }
 
-    /// The body with its `model` swapped for the alias target, when the
-    /// request names an alias; otherwise the body untouched (no re-encoding).
-    pub fn apply_model_alias(&self, body: Bytes) -> Bytes {
-        let target = {
+    /// The alias resolution for one requested name (`None` when it names no
+    /// alias). A single target answers directly. Ranked targets are filtered to
+    /// those that can serve now — an enabled online backend lists the name and
+    /// has a free slot — and the lowest tier among them wins, ties going to the
+    /// target whose serving backends are emptiest. When none can serve now, the
+    /// first-ranked target answers and the request queues as usual.
+    pub fn alias_target(&self, requested: &str) -> Option<String> {
+        let targets = {
             let aliases = self.model_aliases.lock_or_recover();
-            if aliases.is_empty() {
-                return body;
-            }
-            match extract_requested_model(&body)
-                .and_then(|m| aliases.get(&m.trim().to_lowercase()).cloned())
+            aliases.get(&requested.trim().to_lowercase()).cloned()
+        }?;
+        if targets.len() == 1 {
+            return Some(targets[0].0.clone());
+        }
+        let backends = self.backends.lock_or_recover();
+        // The most free slots any enabled online backend has for this model;
+        // `None` when nothing lists it — the normal path owns that case.
+        let idle = |model: &str| -> Option<usize> {
+            backends
+                .iter()
+                .filter(|b| {
+                    b.is_online
+                        && !b.disabled
+                        && b.available_models
+                            .iter()
+                            .any(|m| name_matches_listed(model, m))
+                })
+                .map(|b| self.free_slots(b, false))
+                .max()
+        };
+        let mut best: Option<(u8, usize, &str)> = None;
+        for (model, tier) in &targets {
+            if let Some(slots) = idle(model)
+                && slots > 0
+                && best.is_none_or(|(t, i, _)| *tier < t || (*tier == t && slots > i))
             {
-                Some(t) => t,
-                None => return body,
+                best = Some((*tier, slots, model));
             }
+        }
+        Some(best.map_or_else(|| targets[0].0.clone(), |(_, _, m)| m.to_string()))
+    }
+
+    /// The body with its `model` resolved through the aliases, when the request
+    /// names an alias; otherwise the body untouched (no re-encoding).
+    pub fn apply_model_alias(&self, body: Bytes) -> Bytes {
+        let target = match extract_requested_model(&body).and_then(|m| self.alias_target(&m)) {
+            Some(t) => t,
+            None => return body,
         };
         let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&body) else {
             return body;
@@ -2857,6 +2896,10 @@ impl AppState {
         let Some(obj) = json.as_object_mut() else {
             return body;
         };
+        // A flat alias whose target already matches the request needs no swap.
+        if obj.get("model").and_then(|v| v.as_str()) == Some(target.as_str()) {
+            return body;
+        }
         debug!("model alias: {:?} -> {}", obj.get("model"), target);
         obj.insert("model".to_string(), serde_json::Value::String(target));
         serde_json::to_vec(&json).map(Bytes::from).unwrap_or(body)
@@ -8276,8 +8319,10 @@ mod tests {
     #[tokio::test]
     async fn model_alias_rewrites_the_request() {
         let state = new_test_state(vec!["http://127.0.0.1:9".into()]);
-        let aliases: std::collections::BTreeMap<String, String> =
-            [("Codex-Auto-Review".to_string(), "llama3".to_string())].into_iter().collect();
+        let aliases: std::collections::BTreeMap<String, crate::config::AliasTargets> =
+            [("Codex-Auto-Review".to_string(), crate::config::AliasTargets::Flat("llama3".into()))]
+                .into_iter()
+                .collect();
         state.set_model_aliases(Some(&aliases));
 
         let out = state.apply_model_alias(Bytes::from_static(
@@ -8291,6 +8336,97 @@ mod tests {
         // Not an alias: the exact bytes pass through.
         let body = Bytes::from_static(br#"{"model":"phi4",  "x":1}"#);
         assert_eq!(state.apply_model_alias(body.clone()), body);
+    }
+
+    /// A ranked alias answers the top tier that can serve now: the tier-1
+    /// target while it has a free slot, the tier-2 target while tier 1 is
+    /// full, and the emptiest target when two tie. Equal numbers share.
+    #[test]
+    fn ranked_alias_resolves_to_servable_target() {
+        let state = new_test_state(vec!["http://a:1".into(), "http://b:2".into()]);
+        {
+            let mut bs = state.backends.lock_or_recover();
+            bs[0].is_online = true;
+            bs[0].available_models = Arc::new(set(&["big"]));
+            bs[1].is_online = true;
+            bs[1].available_models = Arc::new(set(&["small"]));
+        }
+        let ranked: std::collections::BTreeMap<String, u8> =
+            [("big".to_string(), 1u8), ("small".to_string(), 2u8)]
+                .into_iter()
+                .collect();
+        let aliases: std::collections::BTreeMap<String, crate::config::AliasTargets> =
+            [("code".to_string(), crate::config::AliasTargets::Ranked(ranked))]
+                .into_iter()
+                .collect();
+        state.set_model_aliases(Some(&aliases));
+
+        assert_eq!(state.alias_target("code").as_deref(), Some("big"));
+        // The tier-1 backend fills up: the tier-2 target answers.
+        state.backends.lock_or_recover()[0].active_requests = 1;
+        assert_eq!(state.alias_target("code").as_deref(), Some("small"));
+        state.backends.lock_or_recover()[0].active_requests = 0;
+        assert_eq!(state.alias_target("code").as_deref(), Some("big"));
+        // Tied targets: the emptiest serves — with tier 1 full, the other one.
+        let tied: std::collections::BTreeMap<String, u8> =
+            [("big".to_string(), 1u8), ("small".to_string(), 1u8)]
+                .into_iter()
+                .collect();
+        let aliases: std::collections::BTreeMap<String, crate::config::AliasTargets> =
+            [("both".to_string(), crate::config::AliasTargets::Ranked(tied))]
+                .into_iter()
+                .collect();
+        state.set_model_aliases(Some(&aliases));
+        state.backends.lock_or_recover()[0].active_requests = 1;
+        assert_eq!(state.alias_target("both").as_deref(), Some("small"));
+    }
+
+    /// Nothing can serve now (every backend offline): the first-ranked target
+    /// answers and the request queues as usual — it is not dropped at resolve.
+    #[test]
+    fn alias_falls_through_when_nothing_can_serve() {
+        let state = new_test_state(vec!["http://a:1".into(), "http://b:2".into()]);
+        let ranked: std::collections::BTreeMap<String, u8> =
+            [("big".to_string(), 1u8), ("small".to_string(), 2u8)]
+                .into_iter()
+                .collect();
+        let aliases: std::collections::BTreeMap<String, crate::config::AliasTargets> =
+            [("code".to_string(), crate::config::AliasTargets::Ranked(ranked))]
+                .into_iter()
+                .collect();
+        state.set_model_aliases(Some(&aliases));
+        // Offline from the start (new_test_state marks backends offline).
+        assert_eq!(state.alias_target("code").as_deref(), Some("big"));
+    }
+
+    /// A flat alias onto a hidden model keeps today's outcome: the resolution
+    /// runs first, and the hidden check answers 404 for the resolved name.
+    #[tokio::test]
+    async fn flat_alias_and_hidden_target_resolution_unchanged() {
+        let state = new_test_state(vec!["http://127.0.0.1:9".into()]);
+        state.backends.lock_or_recover()[0].available_models = Arc::new(set(&["llama3:latest"]));
+        hide_models(&state, "llama3:latest", vec![]);
+        let aliases: std::collections::BTreeMap<String, crate::config::AliasTargets> =
+            [("short".to_string(), crate::config::AliasTargets::Flat("llama3:latest".into()))]
+                .into_iter()
+                .collect();
+        state.set_model_aliases(Some(&aliases));
+        assert!(state.model_blocked("llama3:latest"), "the target is hidden");
+
+        let res = proxy_handler(
+            State(state.clone()),
+            ConnectInfo("127.0.0.1:41020".parse().expect("addr")),
+            Method::POST,
+            HeaderMap::new(),
+            axum::extract::OriginalUri("/v1/chat/completions".parse().expect("uri")),
+            Bytes::from_static(br#"{"model":"short","messages":[]}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(v["error"]["code"], "model_not_found");
     }
 
     /// An aliased request reaches the backend as valid JSON even though the
@@ -8320,8 +8456,15 @@ mod tests {
         });
         let state = new_test_state(vec![url]);
         arm_ollama_backend(&state, None);
-        let aliases: std::collections::BTreeMap<String, String> =
-            [("short".to_string(), "a-longer-model-name".to_string())].into_iter().collect();
+        let aliases: std::collections::BTreeMap<String, crate::config::AliasTargets> =
+            [
+                (
+                    "short".to_string(),
+                    crate::config::AliasTargets::Flat("a-longer-model-name".into()),
+                ),
+            ]
+            .into_iter()
+            .collect();
         state.set_model_aliases(Some(&aliases));
         let worker = tokio::spawn(run_worker(state.clone()));
 
