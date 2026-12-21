@@ -12,10 +12,10 @@ addEventListener('load', () => {
 
   setTimeout(() => { location.hash = '#settings'; }, 300);
 
-  // The tab strip: six tabs, and exactly one panel open.
+  // The tab strip: seven tabs, and exactly one panel open.
   setTimeout(() => {
     const tabs = document.querySelectorAll('#set-tools .seg.set-tabs input[data-tab]');
-    A('settings-tabs-count', tabs.length === 6, `${tabs.length} tabs`);
+    A('settings-tabs-count', tabs.length === 7, `${tabs.length} tabs`);
     A('settings-tabs-one', document.querySelectorAll('#set-form .set-panel').length === 1
       && !!$('#set-form [data-row="timeout"]'), 'one panel, Limits open');
     A('settings-tabs-reload-here', !!$('#set-tools [data-action="reload-config"]')
@@ -30,29 +30,43 @@ addEventListener('load', () => {
     $('input[data-tab="routing"]').click();
   }, 1900);
   setTimeout(() => {
-    const cb = $('#set-ip_identity');
-    A('settings-tabs-switch-draft', S.draft.get('timeout') === 500 && !!cb && !$('#set-form [data-row="timeout"]'),
-      'draft survives the switch; Limits rows are off screen');
-    cb.click();
+    // Routing kept only the routing knobs: the tenant rows live on their own tab.
+    A('settings-routing-lean', !!$('#set-form [data-row="sticky_ttl"]')
+      && !$('#set-form [data-row="ip_identity"]') && !$('#set-form [data-row="label_autopin"]')
+      && !$('#set-form [data-row="tenant_priority"]'), 'Routing holds none of the tenant rows');
+    $('input[data-tab="tenants"]').click();
   }, 2200);
   setTimeout(() => {
-    $('[data-action="settings-save"]').click();
+    const cb = $('#set-ip_identity');
+    A('settings-tenants-rows', !!cb
+      && !!$('#set-form [data-row="label_autopin"]') && !!$('#set-form [data-row="tenant_priority"]')
+      && S.draft.get('timeout') === 500 && !$('#set-form [data-row="timeout"]'),
+      'Tenants rows present; draft survives the switch; Limits rows are off screen');
+    cb.click();
   }, 2500);
+  setTimeout(() => {
+    $('[data-action="settings-save"]').click();
+  }, 2800);
   setTimeout(() => {
     A('settings-tabs-draft', S.draft.size === 0 && val('timeout') === 500 && val('ip_identity') === false,
       `timeout ${val('timeout')}, ip_identity ${val('ip_identity')}`);
-  }, 3600);
+  }, 3900);
 
   // A deep link opens the named tab.
   setTimeout(() => { location.hash = '#settings/review'; route(); }, 4000);
   setTimeout(() => {
     A('settings-tabs-deeplink', !!$('#set-form [data-row="review_concurrency"]')
       && $('input[data-tab="review"]').checked, 'the Review panel is open');
+    location.hash = '#settings/tenants'; route();
   }, 4300);
+  setTimeout(() => {
+    A('settings-tenants-deeplink', !!$('#set-form [data-row="ip_identity"]')
+      && $('input[data-tab="tenants"]').checked, 'the Tenants panel is open');
+    location.hash = '#settings/audit'; route();
+  }, 4500);
 
   // The audit's float and comma-list knobs: the list drafts an array, a
   // sub-one float saves, and the panel rows exist.
-  setTimeout(() => { location.hash = '#settings/audit'; route(); }, 4700);
   setTimeout(() => {
     A('settings-audit-rows', !!$('#set-form [data-row="audit_watch_floor"]')
       && !!$('#set-form [data-row="audit_guard_model"]')

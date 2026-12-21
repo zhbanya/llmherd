@@ -1048,13 +1048,12 @@ addEventListener('load', () => setTimeout(() => {
     `${c.textContent || '(empty)'} want ${want.length}`);
   A10('blocked-rows-unblock', sec.querySelectorAll('#blocked-users button[data-action="unblock"], #blocked-ips button[data-action="unblock"]').length === want.length,
     'one Unblock button per entry');
-  // The autopin switch moved to the Tenants Settings section, not the toolbar:
-  // under a Settings head that follows the Blocked head, inside its own Box.
+  // The Tenants page carries no settings: the Label autopin switch moved to
+  // Settings → Tenants (Auto-enrol named keys), so the page ends at Blocked.
   const heads = [...sec.querySelectorAll('.section-h h2')].map(h => h.textContent);
-  A10('blocked-autopin-in-settings',
-    !!sec.querySelector('.section-h:not(.blocked-h) + .Box .set-row label.switch#autopin-wrap #tenant-autopin')
-    && !sec.querySelector('.page-tools #autopin-wrap')
-    && heads.indexOf('Settings') === heads.indexOf('Blocked') + 1,
+  A10('tenants-page-carries-no-settings',
+    !sec.querySelector('#autopin-wrap') && !sec.querySelector('#tenant-autopin')
+    && !heads.includes('Settings') && heads.includes('Blocked'),
     `heads: ${heads.join(' > ')}`);
   // The empty state: same render path against a blocklist with nothing on it
   // (a shallow copy — the live state stays as every other family sees it).
