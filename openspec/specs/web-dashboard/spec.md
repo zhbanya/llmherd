@@ -6,9 +6,7 @@ Operator views over live work — extended so lease-mode decisions are readable:
 
 ## Where it lives
 
-`src/web/overview.rs` payloads, `src/web/app.js` / `app.css` front-end —
-the Overview Capacity and Activity panels, the Logs table and the Reviews
-page.
+`src/web/app.js` carries the tab list (`SET_GROUPS`), every field's row (`FIELD_META`, `setRow`) and the Tenants page render (`renderTenants`); `src/web/index.html` carries the page skeletons (`#page-tenants`, `#page-settings`).
 
 ## Requirements
 
@@ -310,7 +308,7 @@ The sign-in card SHALL show the llmherd logo image beside the word
 
 ### Requirement: Settings page groups its settings into tabs
 
-The Settings page SHALL present its settings as tabs (Limits, Routing, Security, Audit, Review, Logging) with one open at a time, sharing one draft and one save bar so edits from several tabs save together, and a `#settings/<tab>` link SHALL open the named tab.
+The Settings page SHALL present its settings as tabs (Limits, Routing, Tenants, Security, Audit, Review, Logging) with one open at a time, sharing one draft and one save bar so edits from several tabs save together, and a `#settings/<tab>` link SHALL open the named tab.
 
 #### Scenario: A draft spans tabs
 
@@ -322,9 +320,14 @@ The Settings page SHALL present its settings as tabs (Limits, Routing, Security,
 - **WHEN** the operator follows a `#settings/review` link
 - **THEN** the Settings page opens with the Review panel showing
 
+#### Scenario: The Tenants tab opens as its own panel
+
+- **WHEN** the operator follows a `#settings/tenants` link
+- **THEN** the Settings page opens with the Tenants panel showing, and the Routing panel holds none of its rows
+
 ### Requirement: Settings page offers every editable setting
 
-Every setting the settings API accepts for editing SHALL have a control on the page: tenant priority and label autopin in Routing, Activity history hours and the history record cap in Logging, the audit watch floor, guard model and extra watch hosts in Audit, and the review per-message budget and review concurrency in Review. Every startup-only key SHALL carry a human label in the read-only block.
+Every setting the settings API accepts for editing SHALL have a control on the page: keyless IP identity, tenant priority and auto-enrol named keys in Tenants, Activity history hours and the history record cap in Logging, the audit watch floor, guard model and extra watch hosts in Audit, and the review per-message budget and review concurrency in Review. Every startup-only key SHALL carry a human label in the read-only block.
 
 #### Scenario: A new knob saves into its section
 
@@ -340,6 +343,11 @@ Every setting the settings API accepts for editing SHALL have a control on the p
 
 - **WHEN** the operator sets the Activity history hours to `48` and saves
 - **THEN** `settings.history_hours` reads `48` and the Overview accepts a 48 h window
+
+#### Scenario: Auto-enrol named keys is edited in Settings only
+
+- **WHEN** the operator turns **Auto-enrol named keys** on in the Tenants tab and saves
+- **THEN** `settings.label_autopin` reads `true`, and the Tenants page shows no control for it
 
 ### Requirement: Config reload sits on the Settings page
 
@@ -509,15 +517,6 @@ The dashboard SHALL show blocked IDs and blocked IP addresses as a Blocked secti
 
 - **WHEN** no id or IP is blocked
 - **THEN** both panels show their empty-state lines and the heading shows no count
-
-### Requirement: The Tenants page carries a Tenants settings section
-
-The Tenants page SHALL end with a Settings section holding the **Label autopin** toggle and a short standing explanation of what it does — not in the page toolbar and not only in a tooltip. The row SHALL be shaped like a row of the Settings screen: name with its help text beside the control.
-
-#### Scenario: Autopin has its place and its words
-
-- **WHEN** the operator opens the Tenants page
-- **THEN** below the Blocked section a Settings head sits over a panel whose row carries the Label autopin **toggle** and two sentences on what enrolling a `tenant:label` key means
 
 ### Requirement: An old Blocked link opens the Tenants page
 
