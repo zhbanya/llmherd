@@ -19,7 +19,7 @@ The web UI is **off** unless a password is configured (`LLMHERD_UI_PASSWORD`, or
 The dashboard covers:
 
 - **Overview** — status at a glance over a selectable interval (default 15 min, up to `history_hours` — see below)
-- **Backends** — health, API type, load, and per-backend model lists: open a backend and every model is one row with a **serve switch** (hide it on that backend alone) and **Load** / **Unload**; **Model policy** in the page header opens the mode and the rules (below) and counts what is hidden. Also where backends are configured: **Add** (with **Test connection**), name, token, scheduler mode, **Disable/Enable**, **Remove**, and whether the backend's response text is stored in the log (see [Request logging](request-log.md))
+- **Models** — one page, three tabs. **Backends**: health, API type, load, and per-backend model lists — open a backend and every model is one row with a **serve switch** (hide it on that backend alone) and **Load** / **Unload**; **Model policy** in the page header opens the mode and the rules (below) and counts what is hidden. Also where backends are configured: **Add** (with **Test connection**), name, token, scheduler mode, **Disable/Enable**, **Remove**, and whether the backend's response text is stored in the log (see [Request logging](request-log.md)). **Models**: one row per served model, a chip per backend that lists it, a global serve/hide switch, and per-backend **priority** tiers (below). **Aliases**: every alias in one editor — ranked targets or plain — plus the **fallback model** pick (see [Configuration](configuration.md#fallback-model))
 - **Tenants** — every queue identity with its queue depth and counters; **Block**, **Block IP**, **Unblock**. Registered tenants are two levels: open a row to edit or delete its keys
 - **Blocked** — disabled tenants, blocked ids and blocked IPs
 - **Logs** — the request log, by conversation or by request, and the conversation viewer — see [Logs and the conversation viewer](#logs-and-the-conversation-viewer)
@@ -42,9 +42,11 @@ Numbers cover the chosen interval and come from a history of the last `history_h
 - *Generation speed* is per stream (median).
 - *Share of slot time* is each tenant's part of the backend time used in the window, which is what fair scheduling divides.
 
-## Backends
+## Models
 
-The **Backends** page lists the configured backends and edits the backend list while the proxy runs (saved into `appconf.yaml`, same rules as Settings):
+The **Models** page (the old **Backends** page — `#backends` still lands there) carries three tabs; the last choice is remembered per browser and `#models/aliases` deep-links one.
+
+- **Backends** tab — lists the configured backends and edits the backend list while the proxy runs (saved into `appconf.yaml`, same rules as Settings):
 - **Adding** a backend probes it within 10 s. **Test connection** shows its type, slots and models before you add it.
 - **Disabling** one stops new requests at once; running ones finish.
 - **Removing** one disables it now and drops it from the list at the next restart.
@@ -52,6 +54,8 @@ The **Backends** page lists the configured backends and edits the backend list w
 - **Log capture:** a backend can be marked **Redact log — do not save response text** (`redact_log: true` on its entry, shown as a `redacted` badge in the list). Its requests still log an entry with status, size and timing — only the response text is left out. See [Request logging](request-log.md).
 - **Scheduler:** each row wears a `lease` (violet) or `fair` (slate) pill — the scheduler serving it right now, the same pill and colours the Activity page uses. The editor's **Scheduler** pick (`auto` / `lease` / `fair`) pins the mode: `auto` (the default) runs lease whenever the backend's slot probe reports slots, fair otherwise; a pin holds whatever the probe says. The choice saves into `appconf.yaml` (`scheduler:` on the entry) and applies at the next probe — no restart. See [Scheduler settings](configuration.md#scheduler-settings).
 - **`--backend-urls`:** when given, the list is fixed and the page shows it read-only.
+- **Models tab** — one row per model at least one backend lists and none hides everywhere: the model name, one chip per serving backend (loaded badge, offline mark, stored tier `· #n`), and a global **serve/hide** switch. Open the row: one sub-row per backend with its loaded state, a **priority** tier (1–9, empty = unranked — tier is a preference: the request runs the lowest tier that can serve *now*, a full or offline tier drops to the next), and a switch to hide the model on that backend alone. Tiers save into `models.yaml` and shape routing for that model everywhere, not only requests seen here.
+- **Aliases tab** — the one place aliases are edited: the **Fallback model** select (a model, an alias, or Off — see [Fallback model](configuration.md#fallback-model)), and the alias table: chips show each target and its tier (`model · #1`); **Edit** opens the editor (a model pick + tier per target, any number of targets), **Remove** asks first. Saving always writes the ranked form; a flat `alias: model` entry loads as its one tier-1 target.
 
 ## Settings
 
@@ -64,7 +68,7 @@ The **Settings** page edits `appconf.yaml` itself while the proxy runs.
 - **Reload config** sits in the page's save bar: it re-reads `appconf.yaml`, applies everything live (backends, models, settings), and refreshes the form. It is how a hand-edited file on the server gets picked up without a restart.
 
 **What applies at once:**
-- **Live:** timeouts, slots and queue limits, model aliases, keyless IP identity, label autopin, how far a tenant's own priority claim reaches, unknown-route proxying, the metrics token, the Activity history window and record cap, the audit knobs (mode, thresholds, watch floor, guard and spotter models, extra watch hosts) and the review knobs (model, backend, waits, transcript and per-message budgets, concurrency).
+- **Live:** timeouts, slots and queue limits, model aliases and the fallback model, keyless IP identity, label autopin, how far a tenant's own priority claim reaches, unknown-route proxying, the metrics token, the Activity history window and record cap, the audit knobs (mode, thresholds, watch floor, guard and spotter models, extra watch hosts) and the review knobs (model, backend, waits, transcript and per-message budgets, concurrency).
 - **After a restart:** largest request body.
 - **Read-only:** listen address, log files and store paths. Set these in `appconf.yaml`.
 
@@ -147,7 +151,7 @@ The **Usage** page totals the tokens the proxy served. The figures live in the u
 
 ## Model filtering
 
-Model policy decides which models the proxy serves. It lives on the **Backends** page: a backend's open model list carries the switches, and the **Model policy** button in the page header (which counts the models that are hidden or only partly served) opens the mode and the rules. Rules are case-insensitive globs (`*` any run of characters, `?` one character) matched against the model names backends list, for every backend or only some:
+Model policy decides which models the proxy serves. It lives on the **Models** page: a backend's open model list carries the switches, and the **Model policy** button in the page header (which counts the models that are hidden or only partly served) opens the mode and the rules. Rules are case-insensitive globs (`*` any run of characters, `?` one character) matched against the model names backends list, for every backend or only some:
 
 - **Hide** rules always win. **Allow** rules matter only in *Serve only allowed* mode; the default mode, *Serve all except hidden*, serves every model no hide rule names. Switching modes is safe: rules of the other kind are kept and come back when you switch back.
 - A model's switch in a backend's list adds or removes an exact-name hide rule for **that backend only** — the same model can stay served elsewhere. A model still hidden by a pattern rule cannot be switched on from the list — remove or narrow the pattern.

@@ -112,6 +112,35 @@ pub enum SchedulerMode {
 ///
 /// The web UI edits these in place: a save rewrites `appconf.yaml` itself
 /// (the previous version is kept as `appconf.yaml.bak`).
+/// The value of one alias: today's flat `alias: model` form, or the ranked map
+/// `model: priority` (a lower number is preferred; a missing or zero number ties
+/// at tier 1). A request naming a ranked alias runs the top-priority target that
+/// can serve now — see [`crate::dispatcher::AppState::alias_target`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AliasTargets {
+    Flat(String),
+    Ranked(std::collections::BTreeMap<String, u8>),
+}
+
+impl AliasTargets {
+    /// The targets as (model, tier) ordered by tier then name; a flat alias is a
+    /// single tier-1 target.
+    pub fn targets(&self) -> Vec<(String, u8)> {
+        match self {
+            AliasTargets::Flat(m) => vec![(m.clone(), 1)],
+            AliasTargets::Ranked(map) => {
+                let mut v: Vec<(String, u8)> = map
+                    .iter()
+                    .map(|(m, p)| (m.clone(), (*p).max(1)))
+                    .collect();
+                v.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+                v
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     /// Port to listen on (default 11435).
@@ -145,11 +174,20 @@ pub struct Settings {
     /// `max_concurrent_requests` may then use all of those slots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detect_backend_slots: Option<bool>,
-    /// Model name aliases: a request for the key (any case) is served as the
-    /// value, e.g. `codex-auto-review: Qwen3.8-Flash-Next`. Applied before
-    /// routing, the model policy and metrics; reloaded with the config.
+    /// Model name aliases: a request for the key (any case) is served by one of
+    /// the values — a single model (`codex-auto-review: Qwen3.8-Flash-Next`) or
+    /// a ranked map `model: priority`, where the request runs the top-priority
+    /// target that can serve now and tied targets share by backend idleness.
+    /// Applied before routing, the model policy and metrics; reloaded with the
+    /// config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_aliases: Option<std::collections::BTreeMap<String, String>>,
+    pub model_aliases: Option<std::collections::BTreeMap<String, AliasTargets>>,
+    /// Fallback answer for an unserved request, off unless set: a request that
+    /// (after aliases) names a model no enabled online backend lists runs as
+    /// this model — or, when it names an alias, through that alias once. A
+    /// hidden model keeps its immediate 404 instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_model: Option<String>,
     /// Identify requests that carry neither a tenant key nor `X-User-ID` by
     /// their address, as `ip-<address>` (default true). False: they all
     /// share the `anonymous` queue.
@@ -780,7 +818,8 @@ impl Settings {
         }
         pick!(
             port, host, timeout, load_keep_alive, allow_all_routes, stuck_timeout,
-            max_concurrent_per_backend, detect_backend_slots, model_aliases, ip_identity,
+            max_concurrent_per_backend, detect_backend_slots, model_aliases, fallback_model,
+            ip_identity,
             label_autopin,
             sticky_routing, sticky_ttl, sticky_lag, sticky_max_entries, tenant_priority,
             request_log_path, request_log_max_bytes, request_log_max_files,
@@ -863,8 +902,14 @@ impl Settings {
         }
         if let Some(aliases) = &self.model_aliases {
             for (k, v) in aliases {
-                if k.trim().is_empty() || v.trim().is_empty() {
-                    return Err("model aliases need both a name and a model".into());
+                let bad = match v {
+                    AliasTargets::Flat(m) => m.trim().is_empty(),
+                    AliasTargets::Ranked(map) => {
+                        map.is_empty() || map.iter().any(|(m, _)| m.trim().is_empty())
+                    }
+                };
+                if k.trim().is_empty() || bad {
+                    return Err("model aliases need a name and at least one model".into());
                 }
             }
         }
@@ -1231,5 +1276,71 @@ models:
     #[test]
     fn missing_file_is_error() {
         assert!(load_config("/nonexistent/appconf.yaml").is_err());
+    }
+
+    /// A flat alias keeps its one-target shape; a ranked map sorts by tier then
+    /// name and reads a zero tier as 1. Blank names, an empty ranked map and an
+    /// empty target are refused.
+    #[test]
+    fn fallback_model_setting_parses_and_validates() {
+        let yaml = r#"
+backends:
+  - http://10.137.1.1:11434
+settings:
+  fallback_model: "llama3:latest"
+"#;
+        let tmp = std::env::temp_dir().join("llmherd_test_fb.yaml");
+        std::fs::write(&tmp, yaml).unwrap();
+        let cfg = load_config(tmp.to_str().unwrap()).unwrap();
+        assert_eq!(cfg.settings.fallback_model.as_deref(), Some("llama3:latest"));
+        cfg.settings.validate().unwrap();
+        // Unset is the default: off.
+        assert_eq!(Settings::default().fallback_model, None);
+        Settings::default().validate().unwrap();
+    }
+
+    #[test]
+    fn ranked_alias_values_parse_and_validate() {
+        let yaml = r#"
+backends:
+  - http://10.137.1.1:11434
+settings:
+  model_aliases:
+    flat: "llama3:latest"
+    code:
+      Qwen3.8-27B: 1
+      gemma3:27b: 2
+      untiered: 0
+"#;
+        let tmp = std::env::temp_dir().join("llmherd_test_aliases.yaml");
+        std::fs::write(&tmp, yaml).unwrap();
+        let cfg = load_config(tmp.to_str().unwrap()).unwrap();
+        let aliases = cfg.settings.model_aliases.as_ref().unwrap();
+        assert_eq!(aliases["flat"].targets(), vec![("llama3:latest".into(), 1u8)]);
+        assert_eq!(
+            aliases["code"].targets(),
+            vec![
+                ("Qwen3.8-27B".into(), 1u8),
+                ("untiered".into(), 1u8),
+                ("gemma3:27b".into(), 2u8),
+            ]
+        );
+        cfg.settings.validate().unwrap();
+
+        let bad = |map: std::collections::BTreeMap<String, AliasTargets>| {
+            let s = Settings { model_aliases: Some(map), ..Default::default() };
+            s.validate().expect_err("must refuse")
+        };
+        let mut m = std::collections::BTreeMap::new();
+        m.insert("ok".into(), AliasTargets::Flat("  ".into()));
+        assert!(bad(m.clone()).contains("model aliases"));
+        let mut m = std::collections::BTreeMap::new();
+        m.insert("ok".into(), AliasTargets::Ranked(Default::default()));
+        assert!(bad(m.clone()).contains("model aliases"));
+        let mut inner = std::collections::BTreeMap::new();
+        inner.insert(" ".to_string(), 1u8);
+        let mut m = std::collections::BTreeMap::new();
+        m.insert("ok".into(), AliasTargets::Ranked(inner));
+        assert!(bad(m).contains("model aliases"));
     }
 }

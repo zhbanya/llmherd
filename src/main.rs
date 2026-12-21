@@ -622,6 +622,9 @@ async fn main() {
     if !state.model_aliases.lock_or_recover().is_empty() {
         info!("{} model alias(es) loaded", state.model_aliases.lock_or_recover().len());
     }
+    if let Some(fb) = state.fallback_model.lock_or_recover().as_deref() {
+        info!("fallback model: {fb}");
+    }
     if !eff.detect_backend_slots.unwrap_or(true) {
         info!("Backend slot detection off: every backend uses max_concurrent_per_backend");
     }

@@ -8,6 +8,25 @@ Entries before the rename keep the names that were current at the time.
 
 ### Added
 
+- **Aliases can rank their targets.** An alias may name a priority map
+  (`code: {big: 1, small: 2}`) instead of one model: the request runs the
+  top-ranked target that can serve *now* — a busy, offline or hidden target
+  drops to the next tier instead of making the request wait; equal numbers
+  share, emptiest first. Today's `alias: model` form is unchanged.
+- **Backends can be ranked per model.** The new **Models** page's Models tab
+  (the Backends page, renamed and split into **Backends · Models · Aliases**
+  tabs) gives each model a tier per backend: a request keeps only the lowest
+  tier of the backends that can serve now, so a full or offline preferred
+  box drops it to the next one. Tiers save into `models.yaml` beside the
+  serve/hide policy.
+- **A fallback model answers what nothing serves.** `settings.fallback_model`
+  (default: off) names a model — or an alias — to run a request on when no
+  enabled online backend lists the asked name: `ghost:9b` arrives and is
+  served as the fallback, once. Logs and metrics keep the name that was
+  asked for, the task record keeps both, and a hidden model keeps its 404.
+  The **Aliases** tab picks it in the UI and is now the one place aliases
+  are edited — ranked targets, fallback, all through the settings store.
+
 - **The scheduler mode is now a choice in the UI.** A backend's add/edit
   dialog carries a **Scheduler** pick (**Auto** / **Lease** / **Fair**), and
   every backend row wears the matching pill — violet `lease`, slate `fair` —

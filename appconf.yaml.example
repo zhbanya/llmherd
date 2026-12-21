@@ -56,6 +56,14 @@ settings:
                                  # inference, so they never wait for a slot or take one.
   # model_aliases:             # serve a model under another name (case-insensitive)
   #   codex-auto-review: Qwen3.8-Flash-Next
+  #                          # an alias may rank several models (lower number first;
+  #                          # equal numbers share): the request runs the top-ranked
+  #                          # target that can serve now
+  #   code:
+  #     Qwen3.8-27B: 1
+  #     gemma3:27b: 2
+  # fallback_model: llama3:latest  # answer requests for a model no backend serves with this
+                               #   model (or alias) instead of failing 503; commented out = off
   ip_identity: true            # no key and no X-User-ID: queue as ip-<address> (default true)
   # label_autopin: false       # a key no tenant owns that reads <tenant>:<label> (an enabled
                                #   tenant's name, colon, label) becomes that tenant's key with

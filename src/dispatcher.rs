@@ -58,6 +58,19 @@ fn extract_requested_model(body: &[u8]) -> Option<String> {
         .and_then(|m| m.model)
 }
 
+/// The body with its `model` set to `target`. A body that is not a JSON
+/// object passes through untouched (the caller's bytes stay as they were).
+fn body_with_model(body: Bytes, target: &str) -> Bytes {
+    let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return body;
+    };
+    let Some(obj) = json.as_object_mut() else {
+        return body;
+    };
+    obj.insert("model".to_string(), serde_json::Value::String(target.to_string()));
+    serde_json::to_vec(&json).map(Bytes::from).unwrap_or(body)
+}
+
 pub enum ResponsePart {
     Status(StatusCode, HeaderMap),
     Chunk(Bytes),
@@ -71,6 +84,11 @@ pub struct Task {
     pub body: Bytes,
     pub responder: mpsc::Sender<ResponsePart>,
     pub requested_model: Option<String>,
+    /// When the fallback model rewrote the request, the name the client asked
+    /// for: metric labels and the request's log rows keep it, while
+    /// `requested_model` carries the name that actually routes. `None` when
+    /// nothing was rewritten.
+    pub asked_model: Option<String>,
     /// Set once a "no backend available" warning has been logged for this
     /// task, so stuck requests are visible without spamming the log.
     pub stuck_warned: bool,
@@ -884,8 +902,11 @@ pub struct AppState {
     /// Use the slot count a backend reports as its capacity
     /// (`settings.detect_backend_slots`, default on).
     pub detect_slots: std::sync::atomic::AtomicBool,
-    /// Model aliases, keyed by lowercase alias (`settings.model_aliases`).
-    pub model_aliases: Mutex<HashMap<String, String>>,
+    /// Model aliases, keyed by lowercase alias (`settings.model_aliases`); each
+    /// value is the alias's targets ordered by tier.
+    pub model_aliases: Mutex<HashMap<String, Vec<(String, u8)>>>,
+    /// The fallback model or alias (`settings.fallback_model`); `None` = off.
+    pub fallback_model: Mutex<Option<String>>,
     /// Keyless requests without `X-User-ID` queue as `ip-<address>`
     /// (`settings.ip_identity`, default on).
     pub ip_identity: std::sync::atomic::AtomicBool,
@@ -2618,6 +2639,7 @@ impl AppState {
             max_concurrent_per_backend: std::sync::atomic::AtomicU32::new(max_concurrent_per_backend),
             detect_slots: std::sync::atomic::AtomicBool::new(true),
             model_aliases: Mutex::new(HashMap::new()),
+            fallback_model: Mutex::new(None),
             ip_identity: std::sync::atomic::AtomicBool::new(true),
             model_limits: Mutex::new(build_model_limits(&model_config)),
             model_config: Mutex::new(model_config),
@@ -2824,47 +2846,131 @@ impl AppState {
         (self.backend_capacity(b).0 as usize).saturating_sub(b.active_requests)
     }
 
-    /// Replace the model aliases (keys matched case-insensitively).
-    pub fn set_model_aliases(&self, aliases: Option<&std::collections::BTreeMap<String, String>>) {
+    /// Replace the model aliases (keys matched case-insensitively). A value is
+    /// stored as its targets ordered by tier: a flat alias is one tier-1 target.
+    pub fn set_model_aliases(
+        &self,
+        aliases: Option<&std::collections::BTreeMap<String, crate::config::AliasTargets>>,
+    ) {
         *self.model_aliases.lock_or_recover() = aliases
             .map(|a| {
                 a.iter()
-                    .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string()))
+                    .map(|(k, v)| (k.trim().to_lowercase(), v.targets()))
                     .filter(|(k, v)| !k.is_empty() && !v.is_empty())
                     .collect()
             })
             .unwrap_or_default();
     }
 
-    /// The body with its `model` swapped for the alias target, when the
-    /// request names an alias; otherwise the body untouched (no re-encoding).
-    pub fn apply_model_alias(&self, body: Bytes) -> Bytes {
-        let target = {
+    /// The alias resolution for one requested name (`None` when it names no
+    /// alias). A single target answers directly. Ranked targets are filtered to
+    /// those that can serve now — an enabled online backend lists the name, no
+    /// hide rule blocks it everywhere, and a slot is free — and the lowest tier
+    /// among them wins, ties going to the target whose serving backends are
+    /// emptiest. A hidden target cannot serve now and drops like a full one;
+    /// when none can serve now, the first-ranked target answers and the request
+    /// queues (or is refused) as usual.
+    pub fn alias_target(&self, requested: &str) -> Option<String> {
+        let targets = {
             let aliases = self.model_aliases.lock_or_recover();
-            if aliases.is_empty() {
-                return body;
-            }
-            match extract_requested_model(&body)
-                .and_then(|m| aliases.get(&m.trim().to_lowercase()).cloned())
+            aliases.get(&requested.trim().to_lowercase()).cloned()
+        }?;
+        if targets.len() == 1 {
+            return Some(targets[0].0.clone());
+        }
+        let backends = self.backends.lock_or_recover();
+        let policy = self.model_policy();
+        // The most free slots any enabled online backend has for this model;
+        // `None` when nothing lists it — the normal path owns that case.
+        let idle = |model: &str| -> Option<usize> {
+            backends
+                .iter()
+                .filter(|b| {
+                    b.is_online
+                        && !b.disabled
+                        && b.available_models
+                            .iter()
+                            .any(|m| name_matches_listed(model, m))
+                        && policy_allows(&policy, model, &b.url, &b.available_models)
+                })
+                .map(|b| self.free_slots(b, false))
+                .max()
+        };
+        let mut best: Option<(u8, usize, &str)> = None;
+        for (model, tier) in &targets {
+            if let Some(slots) = idle(model)
+                && slots > 0
+                && best.is_none_or(|(t, i, _)| *tier < t || (*tier == t && slots > i))
             {
-                Some(t) => t,
-                None => return body,
+                best = Some((*tier, slots, model));
             }
+        }
+        Some(best.map_or_else(|| targets[0].0.clone(), |(_, _, m)| m.to_string()))
+    }
+
+    /// The body with its `model` resolved through the aliases, when the request
+    /// names an alias; otherwise the body untouched (no re-encoding).
+    pub fn apply_model_alias(&self, body: Bytes) -> Bytes {
+        let target = match extract_requested_model(&body).and_then(|m| self.alias_target(&m)) {
+            Some(t) => t,
+            None => return body,
         };
-        let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        // A flat alias whose target already matches the request needs no swap.
+        if extract_requested_model(&body).is_some_and(|m| m == target) {
             return body;
-        };
-        let Some(obj) = json.as_object_mut() else {
-            return body;
-        };
-        debug!("model alias: {:?} -> {}", obj.get("model"), target);
-        obj.insert("model".to_string(), serde_json::Value::String(target));
-        serde_json::to_vec(&json).map(Bytes::from).unwrap_or(body)
+        }
+        debug!("model alias: {:?} -> {}", extract_requested_model(&body), target);
+        body_with_model(body, &target)
     }
 
     /// The `model` metric label for a request (see [`model_label_in`]).
     pub fn model_label(&self, requested: Option<&str>) -> String {
         model_label_in(&self.backends.lock_or_recover(), requested)
+    }
+
+    /// Replace the fallback model (`settings.fallback_model`); blank reads as
+    /// off (`None`).
+    pub fn set_fallback_model(&self, fb: Option<&str>) {
+        *self.fallback_model.lock_or_recover() =
+            fb.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    }
+
+    /// True when at least one enabled backend is online and none of the online
+    /// enabled backends lists `requested` — the case the fallback exists for.
+    /// Zero online backends is *not* unserved: then the proxy itself is down
+    /// and the queue still waits out `stuck_timeout` for it.
+    pub fn model_unserved(&self, requested: &str) -> bool {
+        let backends = self.backends.lock_or_recover();
+        let able = |b: &BackendStatus| b.is_online && !b.disabled;
+        backends.iter().any(able)
+            && !backends.iter().any(|b| {
+                able(b)
+                    && b.available_models
+                        .iter()
+                        .any(|m| name_matches_listed(requested, m))
+            })
+    }
+
+    /// The fallback answer for a request that names `requested`: the configured
+    /// fallback when one is set and nothing online serves the request. A
+    /// fallback that names an alias resolves once through the alias table; a
+    /// fallback the policy hides everywhere is refused — a hide rule is an
+    /// explicit "no", a fallback is not. `None` when off, when the request is
+    /// served, when the proxy has nothing online at all, or when the answer
+    /// would equal the ask (the no-loop rule: a fallback is applied once,
+    /// never twice).
+    pub fn fallback_target(&self, requested: &str) -> Option<String> {
+        let fb = self.fallback_model.lock_or_recover().clone()?;
+        let asked = requested.trim();
+        if fb.eq_ignore_ascii_case(asked) || !self.model_unserved(asked) {
+            return None;
+        }
+        let target = self.alias_target(&fb).unwrap_or(fb);
+        let target = target.trim().to_string();
+        if self.model_blocked(&target) {
+            return None;
+        }
+        (!target.eq_ignore_ascii_case(asked)).then_some(target)
     }
 
     /// The current model policy, without holding its lock afterwards.
@@ -3261,6 +3367,22 @@ fn policy_allows(
         }
     }
     !matched && policy.served(requested, url)
+}
+
+/// The operator's preference tier for serving `requested` on this backend:
+/// the stored value under any listed name the request matches (missing = 1,
+/// so an unranked model is served as before). See `ModelPolicyStore::set_priority`.
+fn priority_tier(policy: &crate::model_policy::Policy, requested: &str, b: &BackendStatus) -> u8 {
+    if policy.priorities.is_empty() {
+        return 1;
+    }
+    b.available_models
+        .iter()
+        .filter(|m| name_matches_listed(requested, m))
+        .filter_map(|m| policy.priorities.get(m).and_then(|p| p.get(&b.url)))
+        .min()
+        .copied()
+        .unwrap_or(1)
 }
 
 /// True when the requested model is resident on this backend per its latest
@@ -4600,6 +4722,27 @@ pub async fn run_worker(state: Arc<AppState>) {
                             });
                         }
 
+                        // The per-model operator preference first (Models tab):
+                        // keep only the lowest tier among the backends that can
+                        // serve right now — offline or full backends already left
+                        // the eligible set, so a busy tier-1 box drops the request
+                        // to tier 2. Unranked backends tie at tier 1; the
+                        // load-aware layer below chooses within the kept tier.
+                        if let Some(ref model) = task_ref.requested_model
+                            && !eligible_indices.is_empty()
+                        {
+                            let tier_of = |&i: &usize| priority_tier(&policy, model, &backends[i]);
+                            let min_tier = eligible_indices.iter().map(tier_of).min().unwrap_or(1);
+                            let before = eligible_indices.len();
+                            eligible_indices.retain(|&i| tier_of(&i) == min_tier);
+                            if eligible_indices.len() < before {
+                                debug!(
+                                    "model '{}' preference: keeping tier {min_tier} of {before} eligible backend(s)",
+                                    model
+                                );
+                            }
+                        }
+
                         // Model-load-aware selection among eligible backends (see model_loaded_on):
                         //   tier 1 — the requested model is confirmed loaded on the backend, or the
                         //            backend doesn't report loaded state at all (e.g. vLLM: "available"
@@ -5144,10 +5287,13 @@ pub async fn run_worker(state: Arc<AppState>) {
                 let url = format!("{}{}", backend_url, task.path);
 
                 tokio::spawn(async move {
-                    let log_model = task.requested_model.clone();
+                    // A fallback rewrite keeps the client's name in the labels
+                    // and the log rows; the task routes under the served name.
+                    let log_model = task.asked_model.clone().or_else(|| task.requested_model.clone());
                     let route_families = families_for_route(&task.method, &task.path);
                     // Metric labels, fixed for the request's lifetime.
-                    let m_model = state_clone.model_label(task.requested_model.as_deref());
+                    let m_model = state_clone
+                        .model_label(task.asked_model.as_deref().or(task.requested_model.as_deref()));
                     let m_endpoint = route_template(&task.path);
                     let m_backend = crate::metrics::backend_label(&backend_url);
                     let m_key = task.key_label.clone();
@@ -6100,7 +6246,7 @@ pub async fn proxy_handler(
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     }
     let ip = addr.ip();
-    let body = state.apply_model_alias(body);
+    let mut body = state.apply_model_alias(body);
     // A tenant key decides the queue identity and beats `X-User-ID`, so a key
     // holder cannot hop queues. No key, or one no tenant owns, falls back to
     // `X-User-ID` as before.
@@ -6287,7 +6433,38 @@ pub async fn proxy_handler(
         return model_not_found(&path, model);
     }
 
+    // Fallback model (`settings.fallback_model`, off by default): a request
+    // whose (alias-resolved) name no online backend serves is answered under
+    // the fallback instead of waiting out stuck_timeout. The swap runs once,
+    // here, and a note beside the request records it; metrics and this
+    // request's log rows keep the name that was asked for. A hidden name was
+    // answered 404 above — a hide rule is an explicit "no", a fallback is not.
+    let mut served_model = requested_model.clone();
+    if let Some(asked) = requested_model.as_deref()
+        && let Some(target) = state.fallback_target(asked)
+    {
+        info!("model '{}' is served by no backend; the fallback answers as '{}'", asked, target);
+        body = body_with_model(body, &target);
+        served_model = Some(target.clone());
+        state.log_event(LogEvent {
+            at: std::time::SystemTime::now(),
+            dir: "CTL",
+            user: user_id.clone(),
+            model: Some(asked.to_string()),
+            backend: None,
+            info: format!("fallback '{asked}' -> '{target}'"),
+            content: None,
+            rid: None,
+            session: None,
+            redacted: false,
+        });
+    }
+
     let task_method = method.as_str().to_string();
+    // When the fallback rewrote the ask, the task carries both names: routing
+    // uses the served one, labels and logs keep the asked one.
+    let asked_model =
+        if served_model != requested_model { requested_model.clone() } else { None };
     let sticky = StickyMode::from_u8(
         state
             .sticky_mode
@@ -6402,7 +6579,8 @@ pub async fn proxy_handler(
         headers: task_headers,
         responder: tx,
         body,
-        requested_model: requested_model.clone(),
+        requested_model: served_model,
+        asked_model,
         stuck_warned: false,
         cache_passes: 0,
         queued_at: std::time::Instant::now(),
@@ -7345,6 +7523,7 @@ mod tests {
             body: Bytes::from(format!(r#"{{"model":"{model}","messages":[]}}"#)),
             responder,
             requested_model: Some(model.to_string()),
+        asked_model: None,
             stuck_warned: false,
             cache_passes: 0,
             queued_at: std::time::Instant::now(),
@@ -7421,6 +7600,7 @@ mod tests {
                 body: Bytes::from(r#"{"model":"no-such-model-xyz","messages":[]}"#),
                 responder: tx,
                 requested_model: Some("no-such-model-xyz".to_string()),
+        asked_model: None,
                 stuck_warned: false,
                 cache_passes: 0,
                 queued_at: std::time::Instant::now(),
@@ -7517,6 +7697,7 @@ mod tests {
                 body,
                 responder: tx,
                 requested_model: Some("llama3".to_string()),
+        asked_model: None,
                 stuck_warned: false,
                 cache_passes: 0,
                 queued_at: std::time::Instant::now(),
@@ -7898,6 +8079,7 @@ mod tests {
             body: Bytes::from_static(b"{}"),
             responder: tx,
             requested_model: None,
+        asked_model: None,
             stuck_warned: false,
             cache_passes: 0,
             queued_at: std::time::Instant::now(),
@@ -8013,6 +8195,63 @@ mod tests {
         let chats0 = calls0.lock_or_recover().iter().filter(|(p, _)| p == "/api/chat").count();
         let chats1 = calls1.lock_or_recover().iter().filter(|(p, _)| p == "/api/chat").count();
         assert_eq!((chats0, chats1), (0, 1));
+    }
+
+    /// The per-model priority tier steers the choice: the tier-1 backend gets
+    /// the request while it has a slot; while it is full the tier-2 backend
+    /// answers (preference, not waiting).
+    #[tokio::test]
+    async fn backend_priority_prefers_and_drops_tiers() {
+        let (url0, calls0) = spawn_recording_backend().await;
+        let (url1, calls1) = spawn_recording_backend().await;
+        let state = new_test_state(vec![url0.clone(), url1.clone()]);
+        {
+            let mut backends = state.backends.lock_or_recover();
+            for b in backends.iter_mut() {
+                b.is_online = true;
+                b.api_type = BackendApiType::Ollama;
+                b.available_models = Arc::new(set(&["llama3"]));
+            }
+        }
+        state
+            .model_policy
+            .lock_or_recover()
+            .set_priority("llama3", &url0, Some(1))
+            .unwrap();
+        state
+            .model_policy
+            .lock_or_recover()
+            .set_priority("llama3", &url1, Some(2))
+            .unwrap();
+
+        // Both free: the tier-1 backend answers.
+        let _rx = enqueue_llama_chat(&state, HeaderMap::new());
+        let worker = tokio::spawn(run_worker(state.clone()));
+        let picked = wait_for_picked_backend(&state)
+            .await
+            .expect("no backend picked up the request within 10s");
+        assert_eq!(picked, 0);
+        wait_for_completion(&state, picked).await;
+
+        // The tier-1 box is now full: the tier-2 backend answers instead of
+        // the request waiting for tier 1.
+        state.backends.lock_or_recover()[0].active_requests = 1;
+        let _rx = enqueue_llama_chat(&state, HeaderMap::new());
+        let mut chats1 = 0;
+        for _ in 0..200 {
+            chats1 = calls1.lock_or_recover().iter().filter(|(p, _)| p == "/api/chat").count();
+            if chats1 > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(chats1, 1, "the tier-2 backend served the request");
+        assert_eq!(
+            calls0.lock_or_recover().iter().filter(|(p, _)| p == "/api/chat").count(),
+            1,
+            "the full tier-1 backend took nothing more"
+        );
+        worker.abort();
     }
 
     /// Hidden models are left out of the merged listing.
@@ -8276,8 +8515,10 @@ mod tests {
     #[tokio::test]
     async fn model_alias_rewrites_the_request() {
         let state = new_test_state(vec!["http://127.0.0.1:9".into()]);
-        let aliases: std::collections::BTreeMap<String, String> =
-            [("Codex-Auto-Review".to_string(), "llama3".to_string())].into_iter().collect();
+        let aliases: std::collections::BTreeMap<String, crate::config::AliasTargets> =
+            [("Codex-Auto-Review".to_string(), crate::config::AliasTargets::Flat("llama3".into()))]
+                .into_iter()
+                .collect();
         state.set_model_aliases(Some(&aliases));
 
         let out = state.apply_model_alias(Bytes::from_static(
@@ -8291,6 +8532,249 @@ mod tests {
         // Not an alias: the exact bytes pass through.
         let body = Bytes::from_static(br#"{"model":"phi4",  "x":1}"#);
         assert_eq!(state.apply_model_alias(body.clone()), body);
+    }
+
+    /// A ranked alias answers the top tier that can serve now: the tier-1
+    /// target while it has a free slot, the tier-2 target while tier 1 is
+    /// full, and the emptiest target when two tie. Equal numbers share.
+    #[test]
+    fn ranked_alias_resolves_to_servable_target() {
+        let state = new_test_state(vec!["http://a:1".into(), "http://b:2".into()]);
+        {
+            let mut bs = state.backends.lock_or_recover();
+            bs[0].is_online = true;
+            bs[0].available_models = Arc::new(set(&["big"]));
+            bs[1].is_online = true;
+            bs[1].available_models = Arc::new(set(&["small"]));
+        }
+        let ranked: std::collections::BTreeMap<String, u8> =
+            [("big".to_string(), 1u8), ("small".to_string(), 2u8)]
+                .into_iter()
+                .collect();
+        let aliases: std::collections::BTreeMap<String, crate::config::AliasTargets> =
+            [("code".to_string(), crate::config::AliasTargets::Ranked(ranked))]
+                .into_iter()
+                .collect();
+        state.set_model_aliases(Some(&aliases));
+
+        assert_eq!(state.alias_target("code").as_deref(), Some("big"));
+        // The tier-1 backend fills up: the tier-2 target answers.
+        state.backends.lock_or_recover()[0].active_requests = 1;
+        assert_eq!(state.alias_target("code").as_deref(), Some("small"));
+        state.backends.lock_or_recover()[0].active_requests = 0;
+        assert_eq!(state.alias_target("code").as_deref(), Some("big"));
+        // Tied targets: the emptiest serves — with tier 1 full, the other one.
+        let tied: std::collections::BTreeMap<String, u8> =
+            [("big".to_string(), 1u8), ("small".to_string(), 1u8)]
+                .into_iter()
+                .collect();
+        let aliases: std::collections::BTreeMap<String, crate::config::AliasTargets> =
+            [("both".to_string(), crate::config::AliasTargets::Ranked(tied))]
+                .into_iter()
+                .collect();
+        state.set_model_aliases(Some(&aliases));
+        state.backends.lock_or_recover()[0].active_requests = 1;
+        assert_eq!(state.alias_target("both").as_deref(), Some("small"));
+    }
+
+    /// Nothing can serve now (every backend offline): the first-ranked target
+    /// answers and the request queues as usual — it is not dropped at resolve.
+    #[test]
+    fn alias_falls_through_when_nothing_can_serve() {
+        let state = new_test_state(vec!["http://a:1".into(), "http://b:2".into()]);
+        let ranked: std::collections::BTreeMap<String, u8> =
+            [("big".to_string(), 1u8), ("small".to_string(), 2u8)]
+                .into_iter()
+                .collect();
+        let aliases: std::collections::BTreeMap<String, crate::config::AliasTargets> =
+            [("code".to_string(), crate::config::AliasTargets::Ranked(ranked))]
+                .into_iter()
+                .collect();
+        state.set_model_aliases(Some(&aliases));
+        // Offline from the start (new_test_state marks backends offline).
+        assert_eq!(state.alias_target("code").as_deref(), Some("big"));
+    }
+
+    /// A flat alias onto a hidden model keeps today's outcome: the resolution
+    /// runs first, and the hidden check answers 404 for the resolved name.
+    #[tokio::test]
+    async fn flat_alias_and_hidden_target_resolution_unchanged() {
+        let state = new_test_state(vec!["http://127.0.0.1:9".into()]);
+        state.backends.lock_or_recover()[0].available_models = Arc::new(set(&["llama3:latest"]));
+        hide_models(&state, "llama3:latest", vec![]);
+        let aliases: std::collections::BTreeMap<String, crate::config::AliasTargets> =
+            [("short".to_string(), crate::config::AliasTargets::Flat("llama3:latest".into()))]
+                .into_iter()
+                .collect();
+        state.set_model_aliases(Some(&aliases));
+        assert!(state.model_blocked("llama3:latest"), "the target is hidden");
+
+        let res = proxy_handler(
+            State(state.clone()),
+            ConnectInfo("127.0.0.1:41020".parse().expect("addr")),
+            Method::POST,
+            HeaderMap::new(),
+            axum::extract::OriginalUri("/v1/chat/completions".parse().expect("uri")),
+            Bytes::from_static(br#"{"model":"short","messages":[]}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.expect("body");
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(v["error"]["code"], "model_not_found");
+    }
+
+    /// The fallback (settings.fallback_model): off by default; an ask nothing
+    /// online serves runs under the fallback and the swap is recorded; a
+    /// served name is left alone.
+    #[tokio::test]
+    async fn fallback_model_serves_unserved_request() {
+        let (url, calls) = spawn_recording_backend().await;
+        let state = new_test_state(vec![url]);
+        arm_ollama_backend(&state, None); // online, listing "llama3"
+
+        // Off by default: an unserved ask stays itself.
+        assert_eq!(state.fallback_target("ghost:9b"), None);
+        state.set_fallback_model(Some("llama3"));
+        assert_eq!(state.fallback_target("ghost:9b").as_deref(), Some("llama3"));
+        assert_eq!(state.fallback_target("llama3"), None, "a served name is left alone");
+
+        let worker = tokio::spawn(run_worker(state.clone()));
+        let res = proxy_handler(
+            State(state.clone()),
+            ConnectInfo("127.0.0.1:41030".parse().expect("addr")),
+            Method::POST,
+            HeaderMap::new(),
+            axum::extract::OriginalUri("/api/chat".parse().expect("uri")),
+            Bytes::from_static(br#"{"model":"ghost:9b","messages":[]}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(res.into_body(), usize::MAX).await;
+        worker.abort();
+        assert!(calls.lock_or_recover().iter().any(|(p, _)| p == "/api/chat"));
+    }
+
+    /// The fallback may name an alias: that alias's top-ranked target answers,
+    /// and the fallback is applied once — a fallback never fires a second time.
+    #[tokio::test]
+    async fn fallback_may_name_an_alias_once() {
+        let state = new_test_state(vec!["http://a:1".into()]);
+        state.backends.lock_or_recover()[0].is_online = true;
+        state.backends.lock_or_recover()[0].available_models = Arc::new(set(&["small"]));
+        let aliases: std::collections::BTreeMap<String, crate::config::AliasTargets> = [
+            (
+                "code".to_string(),
+                crate::config::AliasTargets::Flat("small".into()),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        state.set_model_aliases(Some(&aliases));
+        state.set_fallback_model(Some("code"));
+        assert_eq!(state.fallback_target("ghost:9b").as_deref(), Some("small"));
+        // A fallback naming a model nobody lists still applies — once: the
+        // request then follows the normal path under that name.
+        state.set_fallback_model(Some("elsewhere"));
+        assert_eq!(state.fallback_target("ghost:9b").as_deref(), Some("elsewhere"));
+    }
+
+    /// A hidden model keeps its immediate 404 with a fallback set: a hide rule
+    /// is an explicit operator "no".
+    #[tokio::test]
+    async fn hidden_model_still_404_with_fallback() {
+        let state = new_test_state(vec!["http://127.0.0.1:9".into()]);
+        state.backends.lock_or_recover()[0].available_models = Arc::new(set(&["llama3:latest"]));
+        hide_models(&state, "llama3:latest", vec![]);
+        state.set_fallback_model(Some("llama3:latest"));
+        let res = proxy_handler(
+            State(state.clone()),
+            ConnectInfo("127.0.0.1:41030".parse().expect("addr")),
+            Method::POST,
+            HeaderMap::new(),
+            axum::extract::OriginalUri("/v1/chat/completions".parse().expect("uri")),
+            Bytes::from_static(br#"{"model":"llama3:latest","messages":[]}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// A ranked alias drops a hidden target like a full one: the hidden tier-1
+    /// model cannot serve now, so the tier-2 target answers.
+    #[test]
+    fn ranked_alias_drops_a_hidden_target() {
+        let state = new_test_state(vec!["http://a:1".into(), "http://b:2".into()]);
+        {
+            let mut bs = state.backends.lock_or_recover();
+            bs[0].is_online = true;
+            bs[0].available_models = Arc::new(set(&["big"]));
+            bs[1].is_online = true;
+            bs[1].available_models = Arc::new(set(&["small"]));
+        }
+        let ranked: std::collections::BTreeMap<String, u8> =
+            [("big".to_string(), 1u8), ("small".to_string(), 2u8)]
+                .into_iter()
+                .collect();
+        let aliases: std::collections::BTreeMap<String, crate::config::AliasTargets> =
+            [("code".to_string(), crate::config::AliasTargets::Ranked(ranked))]
+                .into_iter()
+                .collect();
+        state.set_model_aliases(Some(&aliases));
+        assert_eq!(state.alias_target("code").as_deref(), Some("big"));
+        hide_models(&state, "big", vec![]);
+        assert_eq!(state.alias_target("code").as_deref(), Some("small"));
+    }
+
+    /// A fallback the policy hides everywhere is refused: the request follows
+    /// the normal path instead of running under a name the operator said no to.
+    #[test]
+    fn a_hidden_fallback_is_refused() {
+        let state = new_test_state(vec!["http://a:1".into()]);
+        state.backends.lock_or_recover()[0].is_online = true;
+        state.backends.lock_or_recover()[0].available_models = Arc::new(set(&["llama3"]));
+        state.set_fallback_model(Some("llama3"));
+        assert_eq!(state.fallback_target("ghost:9b").as_deref(), Some("llama3"));
+        hide_models(&state, "llama3", vec![]);
+        assert_eq!(state.fallback_target("ghost:9b"), None);
+    }
+
+    /// Metrics and the request's log rows keep the name the client asked for;
+    /// only the backend sees the fallback's name (the recording backend here
+    /// serves anything, so the request completes under the fallback).
+    #[tokio::test]
+    async fn fallback_keeps_the_requested_name_in_the_log() {
+        let (url, _calls) = spawn_recording_backend().await;
+        let state = new_test_state(vec![url]);
+        arm_ollama_backend(&state, None); // online, listing "llama3"
+        state.set_fallback_model(Some("llama3"));
+        let worker = tokio::spawn(run_worker(state.clone()));
+        let res = proxy_handler(
+            State(state.clone()),
+            ConnectInfo("127.0.0.1:41031".parse().expect("addr")),
+            Method::POST,
+            HeaderMap::new(),
+            axum::extract::OriginalUri("/api/chat".parse().expect("uri")),
+            Bytes::from_static(br#"{"model":"ghost:9b","messages":[]}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(res.into_body(), usize::MAX).await;
+        worker.abort();
+        // The OUT row names the ask, and a CTL row records the swap.
+        let logs = state.logs.lock_or_recover();
+        assert!(
+            logs.iter()
+                .any(|e| e.dir == "OUT" && e.model.as_deref() == Some("ghost:9b")),
+            "log rows keep the requested name"
+        );
+        assert!(
+            logs.iter().any(|e| e.dir == "CTL" && e.info.contains("fallback")),
+            "a note beside the request records the fallback"
+        );
     }
 
     /// An aliased request reaches the backend as valid JSON even though the
@@ -8320,8 +8804,15 @@ mod tests {
         });
         let state = new_test_state(vec![url]);
         arm_ollama_backend(&state, None);
-        let aliases: std::collections::BTreeMap<String, String> =
-            [("short".to_string(), "a-longer-model-name".to_string())].into_iter().collect();
+        let aliases: std::collections::BTreeMap<String, crate::config::AliasTargets> =
+            [
+                (
+                    "short".to_string(),
+                    crate::config::AliasTargets::Flat("a-longer-model-name".into()),
+                ),
+            ]
+            .into_iter()
+            .collect();
         state.set_model_aliases(Some(&aliases));
         let worker = tokio::spawn(run_worker(state.clone()));
 
@@ -8565,6 +9056,7 @@ mod tests {
                 body,
                 responder: tx,
                 requested_model: Some("qwen3.8-27b".to_string()),
+        asked_model: None,
                 stuck_warned: false,
                 cache_passes: 0,
                 queued_at: std::time::Instant::now(),
@@ -9647,6 +10139,7 @@ mod tests {
                     body: Bytes::from_static(b"{}"),
                     responder: tx,
                     requested_model: None,
+        asked_model: None,
                     stuck_warned: false,
                     cache_passes: 0,
                     queued_at: std::time::Instant::now(),
@@ -9749,6 +10242,7 @@ mod tests {
             body: Bytes::from_static(b"{}"),
             responder: tx,
             requested_model: Some("m".into()),
+        asked_model: None,
             stuck_warned: false,
             cache_passes: 0,
             queued_at: std::time::Instant::now(),
@@ -10219,6 +10713,7 @@ mod tests {
                 body,
                 responder: tx,
                 requested_model: Some("qwen3.8-27b".into()),
+        asked_model: None,
                 stuck_warned: false,
                 cache_passes: 0,
                 queued_at: std::time::Instant::now(),
@@ -10547,6 +11042,7 @@ mod tests {
                 body,
                 responder: tx,
                 requested_model: Some(model.to_string()),
+        asked_model: None,
                 stuck_warned: false,
                 cache_passes: 0,
                 queued_at: std::time::Instant::now(),
@@ -11037,6 +11533,7 @@ mod tests {
                     body: Bytes::from_static(b"{}"),
                     responder: tx,
                     requested_model: None,
+        asked_model: None,
                     stuck_warned: false,
                     cache_passes: 0,
                     queued_at: now,
@@ -11499,6 +11996,7 @@ mod tests {
                 body: Bytes::new(),
                 responder: tx,
                 requested_model: None,
+        asked_model: None,
                 stuck_warned: false,
                 cache_passes: 0,
                 queued_at: std::time::Instant::now(),
@@ -11669,6 +12167,7 @@ mod tests {
                 body: Bytes::from(format!(r#"{{"model":"{}","messages":[]}}"#, model)),
                 responder: tx,
                 requested_model: Some(model.to_string()),
+        asked_model: None,
                 stuck_warned: false,
                 cache_passes: 0,
                 queued_at: std::time::Instant::now(),

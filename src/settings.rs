@@ -26,6 +26,7 @@ pub const EDITABLE: &[(&str, bool)] = &[
     ("max_body_bytes", false),
     ("load_keep_alive", true),
     ("model_aliases", true),
+    ("fallback_model", true),
     ("ip_identity", true),
     ("label_autopin", true),
     ("sticky_routing", true),
@@ -88,6 +89,7 @@ pub fn defaults() -> Settings {
         max_concurrent_per_backend: Some(1),
         detect_backend_slots: Some(true),
         model_aliases: Some(BTreeMap::new()),
+        fallback_model: None,
         ip_identity: Some(true),
         label_autopin: Some(false),
         sticky_routing: Some(crate::config::StickyMode::Prompt),
@@ -290,6 +292,8 @@ pub fn apply(state: &AppState, eff: &Settings) {
         .apply(eff.review.clone().unwrap_or_default());
     *state.metrics_token.lock_or_recover() = eff.metrics_token.clone().filter(|t| !t.is_empty());
     state.set_model_aliases(eff.model_aliases.as_ref());
+    // The fallback answer rides the same live path as the aliases.
+    state.set_fallback_model(eff.fallback_model.as_deref());
     // Capacity or aliases may have changed what can be dispatched.
     state.notify.notify_one();
 }
