@@ -32,17 +32,22 @@ The Settings page SHALL rewrite `appconf.yaml` on save (previous version kept as
 
 #### Scenario: Live keys take effect without restart
 
-- **WHEN** metrics token, aliases or timeout limits are changed in Settings
+- **WHEN** metrics token or timeout limits are changed in Settings
 - **THEN** they apply immediately while restart-only settings report pending
 
 ### Requirement: Backends page edits the backend list
 
-The Backends page SHALL add backends by probing them first, disable a backend so new requests stop at once (running ones finish), remove as disable-plus-drop-at-restart, carry names and the per-backend log-capture switch into the saved file, and render read-only when backends came from `--backend-urls`.
+The Models page (the Backends page renamed; route `#models`, `#backends` maps to it) SHALL organize its content in tabs Backends, Models and Aliases, remembering the last tab per browser. It SHALL add backends by probing them first, disable a backend so new requests stop at once, remove as disable-plus-drop-at-restart, carry names and the per-backend log-capture switch into the saved file, and render read-only when backends came from `--backend-urls`.
 
 #### Scenario: Disable stops new work
 
 - **WHEN** a backend is disabled from the page
 - **THEN** no new request is routed to it while in-flight requests complete
+
+#### Scenario: The old route opens the page
+
+- **WHEN** a bookmarked `#backends` address is opened
+- **THEN** the Models page opens on its Backends tab
 
 ### Requirement: Model filtering rules serve or hide
 
@@ -704,3 +709,36 @@ refresh with the poll; opening a review from elsewhere (an Overview pill, a
 
 - **WHEN** a review is opened from an Overview pill or a `#reviews/<id>` link
 - **THEN** the page shows that review's detail, not the list
+
+### Requirement: Models tab ranks serving backends
+
+The Models tab SHALL list one row per model a backend lists that no rule hides everywhere: the name, a chip per serving backend (loaded and offline states visible), and a serve/hide switch for the model on every backend. Opening a row SHALL show each serving backend with its state, a per-backend hide switch, and a priority number (blank = unranked, all tie); a change SHALL persist live and steer the next requests.
+
+#### Scenario: Ranking steers the next requests
+
+- **WHEN** the operator gives one backend priority 1 and another priority 2 for a model
+- **THEN** later requests for that model go to the priority-1 backend while it can serve
+
+#### Scenario: Switch off hides the model everywhere
+
+- **WHEN** a model's row switch is switched off in the Models tab
+- **THEN** the model is hidden on every backend and leaves the list
+
+### Requirement: Aliases tab edits aliases and fallback
+
+The Aliases tab SHALL list every alias with its ranked targets, add and remove aliases, edit each in a form of model rows with priority numbers, and offer a **Fallback model** select — Off, a served model name, or an alias name. Writing aliases and the fallback SHALL go through the settings store, apply live, and migrate a flat `alias: model` entry to the ranked form on its first edit. The Settings page no longer edits aliases.
+
+#### Scenario: A ranked alias is created
+
+- **WHEN** the operator adds alias `code` ranking two models 1 and 2
+- **THEN** a request for `code` serves the priority-1 model while it can serve
+
+#### Scenario: The fallback select writes the setting
+
+- **WHEN** the operator picks a model (or alias) in the Fallback model select
+- **THEN** `settings.fallback_model` is written and takes effect at once
+
+#### Scenario: A flat config alias appears
+
+- **WHEN** `appconf.yaml` carries `alias: model` written by hand
+- **THEN** the Aliases tab lists it as a one-target alias

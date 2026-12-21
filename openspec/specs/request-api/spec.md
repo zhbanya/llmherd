@@ -153,3 +153,65 @@ A `late_headers` wait over `max_hold_s`, or a `low`/`background` run start over 
 
 - **WHEN** the same session re-sends the skipped request after 20 s with `Retry-After: 30`
 - **THEN** it resumes at its old queue position; a retry after `Retry-After` + 30 s joins at the tail
+
+### Requirement: Ranked aliases resolve to a servable model
+
+`settings.model_aliases` SHALL accept, besides today's `alias: model` form, a ranked form `alias: { model: priority, … }` where a lower number is preferred. A request naming a ranked alias SHALL be resolved before it queues to the highest-priority target that can serve now: an enabled online backend lists it and has a free slot. A target hidden on every backend cannot serve now and drops a tier like a full one. Tied targets SHALL share the load by backend idleness; when no target can serve now, the request runs under the first-ranked name.
+
+#### Scenario: Top tier full, next answers
+
+- **WHEN** `code` ranks big=1, small=2 and every backend listing big is full
+- **THEN** the request for `code` runs as small
+
+#### Scenario: Tied priorities share
+
+- **WHEN** two tier-1 targets of one alias can both serve
+- **THEN** requests for the alias spread over both rather than sticking to one
+
+#### Scenario: A flat alias is unchanged
+
+- **WHEN** `appconf.yaml` keeps `alias: model` (one target)
+- **THEN** requests for that alias resolve to that model as today
+
+### Requirement: Per-model backend priority
+
+The model store SHALL keep a priority tier per (model, backend): a smaller number is preferred. When it picks a backend for a request, the proxy SHALL choose among the lowest-numbered tier of backends that can serve it right now; a backend with no entry ties at tier 1; backends sharing the chosen tier are picked as today. A model with no priority entries SHALL be served exactly as before.
+
+#### Scenario: The preferred backend gets the request
+
+- **WHEN** `llama3:latest` ranks backend A at 1 and backend B at 2, and both can serve
+- **THEN** new requests go to A
+
+#### Scenario: Full or offline drops a tier
+
+- **WHEN** A is offline or every A slot is busy
+- **THEN** the request goes to B without waiting for A
+
+#### Scenario: Same tier shares
+
+- **WHEN** two backends share the top tier of a model
+- **THEN** both take requests, as the engine shares today
+
+### Requirement: Fallback model for unserved requests
+
+`settings.fallback_model` (empty = off, the default) names a model or an alias. After alias resolution, when a request names a model no enabled online backend lists, the proxy SHALL answer it under the fallback, once: a fallback naming an alias resolves that alias and never triggers another fallback. A hidden model SHALL keep its immediate `404` and SHALL not fall back.
+
+#### Scenario: Off means off
+
+- **WHEN** `fallback_model` is unset and a client names a model no backend lists
+- **THEN** the request waits out `stuck_timeout` and fails `503` as today
+
+#### Scenario: The spare answers
+
+- **WHEN** `fallback_model: llama3:latest` is set and `foo:9b` names nothing
+- **THEN** the request runs as `llama3:latest` and the log records the rewrite
+
+#### Scenario: The fallback may name an alias
+
+- **WHEN** the fallback names alias `code`
+- **THEN** the request resolves through `code`'s ranking, once
+
+#### Scenario: A hidden model still answers 404
+
+- **WHEN** a hide rule hides the requested model everywhere and a fallback is set
+- **THEN** the proxy answers `404` at once and never falls back
