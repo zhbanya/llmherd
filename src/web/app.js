@@ -2194,15 +2194,6 @@ function renderTenants(st) {
   }
   const anyOpen = rows.some(r => S.openTenants.has(r.id));
   $('#tenant-expand').textContent = anyOpen ? 'Collapse all' : 'Expand all';
-  // The autopin switch lives in the page's Settings section: the setting is
-  // about tenant keys, and this is where keys are handed out. The field travels with the settings payload.
-  const f = setField('label_autopin');
-  const ap = $('#tenant-autopin');
-  ap.checked = f ? !!f.value : false;
-  ap.disabled = !f || !!f.locked_by;
-  $('#autopin-wrap').title = f?.locked_by
-    ? `label_autopin is set by ${f.locked_by}, which wins over the web UI`
-    : 'A key no tenant owns that reads <tenant>:<label> — an enabled tenant’s name, a colon, a label — enrols itself as that tenant’s key with that label. On, anyone who knows a tenant name can get a key; off, only keys given out here are known.';
   setHTML($('#tenant-list'), rows.length ? `<table class="table table-striped">
     <tr><th>Tenant / key</th><th class="num">Queue</th><th class="num">Done</th><th class="num">Drop</th><th>Last used</th><th class="num"></th></tr>
     ${rows.map(r => tenantRow(r, st) + keyRows(r)).join('')}
@@ -4988,7 +4979,8 @@ const FIELD_META = {
 };
 const SET_GROUPS = [
   ['limits', 'Limits', 'Scheduling & limits', ['timeout', 'stuck_timeout', 'max_concurrent_per_backend', 'detect_backend_slots', 'max_queued_bytes', 'max_body_bytes', 'load_keep_alive']],
-  ['routing', 'Routing', 'Routing', ['ip_identity', 'label_autopin', 'sticky_routing', 'sticky_ttl', 'sticky_lag', 'sticky_max_entries', 'tenant_priority', 'allow_all_routes']],
+  ['routing', 'Routing', 'Routing', ['sticky_routing', 'sticky_ttl', 'sticky_lag', 'sticky_max_entries', 'allow_all_routes']],
+  ['tenants', 'Tenants', 'Tenants & keys', ['ip_identity', 'label_autopin', 'tenant_priority']],
   ['security', 'Security', 'Security', ['@password', 'metrics_token']],
   ['audit', 'Audit', 'Security audit', ['audit_mode', 'audit_flag_threshold', 'audit_watch_floor', 'audit_tool_model', 'audit_tool_flag_threshold', 'audit_chain_turns', 'audit_scan_redacted', 'audit_backend', 'audit_guard_model', 'audit_extra_watch_hosts', '@auditstate']],
   ['review', 'Review', 'Conversation review', ['review_enabled', 'review_model', 'review_backend', 'review_quiet_secs', 'review_swap_idle_secs', 'review_timeout_secs', 'review_max_transcript_chars', 'review_max_message_chars', 'review_concurrency']],
@@ -5796,19 +5788,6 @@ $('#lv-dl').addEventListener('click', () => lvDownload().catch(e => toast(e.mess
 $('#lv-del').addEventListener('click', () => lvDelete().catch(e => toast(e.message, false)));
 $('#dlg-log').addEventListener('close', lvDeleteDisarm);
 $('#tenant-filter').addEventListener('change', e => { S.tenantFilter = e.target.value; render(); });
-// The Tenants page's autopin switch writes the one setting through the same
-// path the Settings form uses; the answer carries the fresh field back.
-$('#tenant-autopin').addEventListener('change', async e => {
-  const on = e.target.checked;
-  try {
-    settingsChanged(await api('PUT', 'settings', { set: { label_autopin: on } }));
-    toast(on ? 'Label autopin on: a "<tenant>:<label>" key enrols itself' : 'Label autopin off');
-  } catch (err) {
-    e.target.checked = !on;
-    toast(err.message, false);
-  }
-  render();
-});
 $('#model-mode').addEventListener('change', e => setModelMode(e.target.value));
 $(`#ov-req-show input[value="${S.reqShow}"]`).checked = true;
 $(`#ov-tl-group input[value="${S.tlGroup}"]`).checked = true;
