@@ -107,6 +107,15 @@ Entries before the rename keep the names that were current at the time.
 
 ### Changed
 
+- **Tenant settings have one home: a new Tenants tab in Settings.**
+  **Identify keyless tenants by IP**, **Auto-enrol named keys** and **Tenant
+  priority** left the Routing tab for their own **Tenants** tab
+  (`#settings/tenants`). Auto-enrol named keys had been editable from two
+  places — its Settings row and a **Label autopin** switch at the bottom of
+  the Tenants page — and one setting under two names read as two settings.
+  The switch is gone; the Tenants page ends at **Blocked**, and the setting
+  keeps its name in one place.
+
 - **The dev-flow playbook now matches this machine.** The live-walk instance
   binds to the LAN with the test dashboard password (without one, `/ui`
   answers a bare 404 that reads like a routing bug); the health probe and the

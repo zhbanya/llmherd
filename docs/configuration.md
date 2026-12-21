@@ -45,7 +45,7 @@ settings:
                                    # commented out = off — the request fails or waits as before
   ip_identity: true              # requests with no tenant key and no X-User-ID queue as ip-<address>;
                                  # false = they all share "anonymous" (default true)
-  # label_autopin: false         # label autopin: a key no tenant owns that reads <tenant>:<label>
+  # label_autopin: false         # auto-enrol named keys: a key no tenant owns that reads <tenant>:<label>
                                  # (an enabled tenant's name, a colon, a label) becomes that tenant's
                                  # key with that label, saved to tenants.yaml at once — devices enrol
                                  # their own labelled keys. On, knowing a tenant name is the only
