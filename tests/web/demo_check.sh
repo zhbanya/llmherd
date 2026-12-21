@@ -34,13 +34,13 @@ out=$("$shell" --no-sandbox --disable-gpu --enable-logging=stderr \
 printf '%s\n' "$out" | grep -E 'ASSERT ' || true
 # The driver's older families (log viewer, address, compaction) are known
 # frame-race flakes under the headless shell — they coin-flip on clean master
-# (playbook: implement). This gate's verdict covers the blocked-* family it
-# was written for; everything else prints for a human to weigh.
-if printf '%s\n' "$out" | grep -q 'ASSERT FAIL blocked-'; then
-  echo "demo_check: FAILED (blocked family)"
+# (playbook: implement). This gate's verdict covers the blocked-* and
+# tenants-page-* families it was written for; everything else prints for a human to weigh.
+if printf '%s\n' "$out" | grep -qE 'ASSERT FAIL (blocked-|tenants-page-)'; then
+  echo "demo_check: FAILED (blocked / tenants-page families)"
   exit 1
 fi
-n=$(printf '%s\n' "$out" | grep -c 'ASSERT PASS blocked-' || true)
+n=$(printf '%s\n' "$out" | grep -cE 'ASSERT PASS (blocked-|tenants-page-)' || true)
 [ "$n" -gt 0 ] || { echo "demo_check: blocked family silent — no PASS blocked-* line (crash before the asserts?)"; exit 1; }
 other=$(printf '%s\n' "$out" | grep -c 'ASSERT FAIL ' || true)
-echo "demo_check: blocked family green ($n asserts); other families: $other failing (known flakes, printed above)"
+echo "demo_check: blocked + tenants-page families green ($n asserts); other families: $other failing (known flakes, printed above)"
